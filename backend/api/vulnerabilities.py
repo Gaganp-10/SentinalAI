@@ -11,6 +11,7 @@ from backend.models.models import Vulnerability, File, Project, User
 from backend.models.schemas import VulnerabilityOut, VulnerabilityUpdate, ApplyFixResponse
 from backend.api.auth import get_current_user
 from backend.utils.config import settings
+from backend.utils.filesystem import resolve_project_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +154,7 @@ def regenerate_vulnerability_fix(
         
     # Find original file source
     project_id = vuln.file.project_id
-    project_dir = os.path.abspath(os.path.join(settings.UPLOAD_DIR, str(project_id)))
-    full_file_path = os.path.join(project_dir, vuln.file.filepath)
+    full_file_path = resolve_project_file_path(project_id, vuln.file.filepath)
     
     full_file_content = ""
     if os.path.exists(full_file_path):
@@ -265,16 +265,8 @@ def apply_vulnerability_fix(
         )
 
     project_id = vuln.file.project_id
-    base_upload_dir = os.path.abspath(settings.UPLOAD_DIR)
-    project_dir = os.path.abspath(os.path.join(base_upload_dir, str(project_id)))
-    full_file_path = os.path.abspath(os.path.join(project_dir, vuln.file.filepath))
-
-    # Path traversal validation
-    if not full_file_path.startswith(project_dir) or not full_file_path.startswith(base_upload_dir):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: Invalid file path"
-        )
+    full_file_path = resolve_project_file_path(project_id, vuln.file.filepath)
+    project_dir = os.path.realpath(os.path.join(settings.UPLOAD_DIR, str(project_id)))
 
     if not os.path.exists(full_file_path):
         raise HTTPException(
