@@ -12,6 +12,7 @@ from backend.models.schemas import MentorAnswer
 from backend.api.auth import get_current_user
 from backend.ai.provider import get_ai_provider
 from backend.utils.config import settings
+from backend.utils.filesystem import resolve_project_file_path
 
 router = APIRouter(prefix="/ai", tags=["AI Mentor"])
 
@@ -219,18 +220,23 @@ def ask_security_mentor(
                 dep_version=dep_version,
             )
         else:
-            # Code finding: read full source file for context
+            # Code finding: read full source file for context with containment validation
             project_id = vuln.file.project_id
-            project_dir = os.path.abspath(os.path.join(settings.UPLOAD_DIR, str(project_id)))
-            full_file_path = os.path.join(project_dir, vuln.file.filepath)
-            
             full_file_content = None
-            if os.path.exists(full_file_path):
-                try:
+            try:
+                full_file_path = resolve_project_file_path(project_id, vuln.file.filepath)
+                if os.path.exists(full_file_path):
                     with open(full_file_path, "r", encoding="utf-8", errors="ignore") as f:
                         full_file_content = f.read()
-                except Exception as e:
-                    logger.warning(f"Could not load full source file for AI mentor: {e}")
+            except HTTPException as e:
+                logger.warning(
+                    "Filesystem containment violation in AI mentor for project %s, file %s: %s",
+                    project_id,
+                    vuln.file.filepath,
+                    e.detail
+                )
+            except Exception as e:
+                logger.warning(f"Could not load full source file for AI mentor: {e}")
                     
             answer_text = provider.ask_question(
                 question=folded_question,

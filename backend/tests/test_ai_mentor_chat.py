@@ -1,6 +1,8 @@
+import os
 import pytest
 from backend.models.models import User, Project, File, Vulnerability
 from backend.api.auth import create_access_token
+from backend.utils.config import settings
 import uuid
 
 def create_test_context(db):
@@ -177,4 +179,194 @@ def test_vulnerable_dependency_copilot_context(client, db, monkeypatch):
 
     # Never sends full manifest
     assert "Vulnerable dependency in `requirements.txt`" in copilot_context
+
+
+def test_ai_mentor_code_finding_valid_path_reads_source(client, db, monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from backend.api import ai as ai_module
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+
+    user, _, headers = create_test_context(db)
+    project = db.query(Project).filter(Project.user_id == user.id).first()
+
+    proj_dir = tmp_path / str(project.id)
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    nested_dir = proj_dir / "src" / "api"
+    nested_dir.mkdir(parents=True, exist_ok=True)
+    real_file = nested_dir / "endpoints.py"
+    source_content = "def execute_user_query(q):\n    eval(q)\n"
+    real_file.write_text(source_content, encoding="utf-8")
+
+    code_file = File(
+        project_id=project.id,
+        filename="endpoints.py",
+        filepath="src/api/endpoints.py",
+        size=len(source_content)
+    )
+    db.add(code_file)
+    db.commit()
+    db.refresh(code_file)
+
+    code_vuln = Vulnerability(
+        file_id=code_file.id,
+        type="eval_used",
+        line_number=2,
+        severity="critical",
+        description="Dynamic code execution with eval()",
+        code_snippet="eval(q)",
+        suggested_fix="ast.literal_eval(q)",
+        source_tool="bandit"
+    )
+    db.add(code_vuln)
+    db.commit()
+    db.refresh(code_vuln)
+
+    mock_provider = MagicMock()
+    mock_provider.ask_question.return_value = "Avoid using eval() on untrusted user input."
+    monkeypatch.setattr(ai_module, "get_ai_provider", lambda: mock_provider)
+
+    res = client.post(
+        "/api/ai/ask",
+        json={
+            "vuln_id": str(code_vuln.id),
+            "question": "How do I fix this eval vulnerability?"
+        },
+        headers=headers
+    )
+    assert res.status_code == 200
+    mock_provider.ask_question.assert_called_once()
+    call_kwargs = mock_provider.ask_question.call_args[1]
+    assert call_kwargs["full_file_source"] == source_content
+
+
+def test_ai_mentor_rejects_parent_directory_traversal(client, db, monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from backend.api import ai as ai_module
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+
+    user, _, headers = create_test_context(db)
+    project = db.query(Project).filter(Project.user_id == user.id).first()
+
+    proj_dir = tmp_path / str(project.id)
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    # Sensitive host/server file outside project directory
+    secret_file = tmp_path / "host_secrets.txt"
+    secret_file.write_text("SUPER_SECRET_KEY = 'secret123'\n", encoding="utf-8")
+
+    traversal_file = File(
+        project_id=project.id,
+        filename="secrets.txt",
+        filepath="../host_secrets.txt",
+        size=30
+    )
+    db.add(traversal_file)
+    db.commit()
+    db.refresh(traversal_file)
+
+    code_vuln = Vulnerability(
+        file_id=traversal_file.id,
+        type="hardcoded_secret",
+        line_number=1,
+        severity="high",
+        description="Hardcoded secret detected",
+        code_snippet="SUPER_SECRET_KEY = 'secret123'",
+        suggested_fix="os.getenv('SECRET_KEY')",
+        source_tool="ast"
+    )
+    db.add(code_vuln)
+    db.commit()
+    db.refresh(code_vuln)
+
+    mock_provider = MagicMock()
+    mock_provider.ask_question.return_value = "Never hardcode secrets in source files."
+    monkeypatch.setattr(ai_module, "get_ai_provider", lambda: mock_provider)
+
+    res = client.post(
+        "/api/ai/ask",
+        json={
+            "vuln_id": str(code_vuln.id),
+            "question": "How should I handle secrets?"
+        },
+        headers=headers
+    )
+    assert res.status_code == 200
+    mock_provider.ask_question.assert_called_once()
+    call_kwargs = mock_provider.ask_question.call_args[1]
+
+    # Critical security assertion: full_file_source must be None; the outside file must NOT be read
+    assert call_kwargs["full_file_source"] is None
+    # Verify outside file was untouched
+    assert secret_file.read_text(encoding="utf-8") == "SUPER_SECRET_KEY = 'secret123'\n"
+
+
+def test_ai_mentor_rejects_symlink_escape(client, db, monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+    from backend.api import ai as ai_module
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+
+    user, _, headers = create_test_context(db)
+    project = db.query(Project).filter(Project.user_id == user.id).first()
+
+    proj_dir = tmp_path / str(project.id)
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    # Outside target file
+    outside_file = tmp_path / "outside_service.py"
+    outside_file.write_text("DATABASE_PASSWORD = 'root'\n", encoding="utf-8")
+
+    # Symlink within project pointing to outside file
+    symlink_path = proj_dir / "symlink_service.py"
+    try:
+        os.symlink(str(outside_file), str(symlink_path))
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation not supported or restricted on this platform.")
+
+    symlink_file = File(
+        project_id=project.id,
+        filename="symlink_service.py",
+        filepath="symlink_service.py",
+        size=26
+    )
+    db.add(symlink_file)
+    db.commit()
+    db.refresh(symlink_file)
+
+    code_vuln = Vulnerability(
+        file_id=symlink_file.id,
+        type="hardcoded_secret",
+        line_number=1,
+        severity="high",
+        description="Hardcoded password",
+        code_snippet="DATABASE_PASSWORD = 'root'",
+        suggested_fix="os.getenv('DB_PASS')",
+        source_tool="ast"
+    )
+    db.add(code_vuln)
+    db.commit()
+    db.refresh(code_vuln)
+
+    mock_provider = MagicMock()
+    mock_provider.ask_question.return_value = "Use environment variables for passwords."
+    monkeypatch.setattr(ai_module, "get_ai_provider", lambda: mock_provider)
+
+    res = client.post(
+        "/api/ai/ask",
+        json={
+            "vuln_id": str(code_vuln.id),
+            "question": "How to secure database credentials?"
+        },
+        headers=headers
+    )
+    assert res.status_code == 200
+    mock_provider.ask_question.assert_called_once()
+    call_kwargs = mock_provider.ask_question.call_args[1]
+
+    # Assert symlinked target outside project is NOT read into full_file_source
+    assert call_kwargs["full_file_source"] is None
+    assert outside_file.read_text(encoding="utf-8") == "DATABASE_PASSWORD = 'root'\n"
+
 
