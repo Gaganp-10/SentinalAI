@@ -11,7 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File as FastA
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
+import threading
 from uuid import UUID
 
 from backend.database.session import get_db
@@ -26,47 +27,214 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="", tags=["Files"])
 
 # ─── Daily per-user upload abuse tracker ──────────────────────────────────────
-# user_id -> list of (timestamp_epoch, byte_size)
+# Process-local concurrency & rate limiting state:
+# Synchronized via _upload_history_lock. In SentinelAI's container deployment
+# (single worker uvicorn process per container), this provides thread-safe quota
+# enforcement, atomic in-flight reservation, and empty-history pruning.
+_upload_history_lock = threading.Lock()
+# user_id -> list of (timestamp_epoch, byte_size) for completed uploads
 _user_daily_upload_history: Dict[UUID, List[Tuple[float, int]]] = {}
+# reservation_id -> (user_id, timestamp_epoch, estimated_bytes) for in-flight requests
+_active_upload_reservations: Dict[UUID, Tuple[UUID, float, int]] = {}
+_last_upload_cleanup: float = 0.0
+MAX_UPLOAD_TRACKED_USERS: int = 10000
+MAX_ACTIVE_UPLOAD_RESERVATIONS: int = 1000
+
+def _cleanup_expired_upload_records_under_lock(now: float):
+    """
+    Cleans expired rate-limit records and active reservations older than 24 hours.
+    Evicts empty user entries completely to prevent memory leaks.
+    Must be called while holding _upload_history_lock.
+    """
+    global _last_upload_cleanup
+    cutoff = now - 86400.0
+
+    # Prune stale in-flight reservations (> 3600s)
+    stale_reservations = [
+        rid for rid, (_, ts, _) in _active_upload_reservations.items()
+        if ts < now - 3600.0
+    ]
+    for rid in stale_reservations:
+        del _active_upload_reservations[rid]
+
+    # Prune user upload histories and evict empty keys
+    users_to_delete = []
+    for user_id, history in list(_user_daily_upload_history.items()):
+        unexpired = [entry for entry in history if entry[0] >= cutoff]
+        if unexpired:
+            _user_daily_upload_history[user_id] = unexpired
+        else:
+            users_to_delete.append(user_id)
+
+    for uid in users_to_delete:
+        del _user_daily_upload_history[uid]
+
+    _last_upload_cleanup = now
+
+def reserve_upload_quota(user_id: UUID, estimated_bytes: int = 0) -> UUID:
+    """
+    Atomically checks user daily limits and creates an in-flight reservation.
+    Accounts for both completed uploads and active in-flight reservations.
+    Must be followed by finalize_upload_quota or release_upload_reservation.
+    """
+    now = time.time()
+    cutoff = now - 86400.0
+    with _upload_history_lock:
+        if (
+            now - _last_upload_cleanup > 60.0
+            or len(_user_daily_upload_history) >= MAX_UPLOAD_TRACKED_USERS
+            or len(_active_upload_reservations) >= MAX_ACTIVE_UPLOAD_RESERVATIONS
+        ):
+            _cleanup_expired_upload_records_under_lock(now)
+
+        # Capacity ceiling check for active in-flight reservations
+        if len(_active_upload_reservations) >= MAX_ACTIVE_UPLOAD_RESERVATIONS:
+            logger.warning(
+                "Upload rate limiter active reservations capacity reached (%d); rejecting incoming reservation",
+                MAX_ACTIVE_UPLOAD_RESERVATIONS
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many concurrent uploads in progress. Please try again later."
+            )
+
+        # Capacity ceiling check for untracked users
+        if user_id not in _user_daily_upload_history and len(_user_daily_upload_history) >= MAX_UPLOAD_TRACKED_USERS:
+            logger.warning(
+                "Upload rate limiter capacity reached with unexpired records; rejecting untracked user"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Daily upload request limit exceeded. Please try again later."
+            )
+
+        completed = [e for e in _user_daily_upload_history.get(user_id, []) if e[0] >= cutoff]
+        active = [
+            (ts, sz) for (uid, ts, sz) in _active_upload_reservations.values()
+            if uid == user_id and ts >= cutoff
+        ]
+
+        if settings.MAX_DAILY_UPLOADS_PER_USER is not None and settings.MAX_DAILY_UPLOADS_PER_USER >= 0:
+            if len(completed) + len(active) >= settings.MAX_DAILY_UPLOADS_PER_USER:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Daily upload request limit exceeded ({settings.MAX_DAILY_UPLOADS_PER_USER} uploads per 24 hours)."
+                )
+
+        if settings.MAX_DAILY_UPLOAD_MB_PER_USER is not None and settings.MAX_DAILY_UPLOAD_MB_PER_USER >= 0:
+            if estimated_bytes > 0:
+                current_bytes = sum(e[1] for e in completed) + sum(e[1] for e in active)
+                max_bytes = settings.MAX_DAILY_UPLOAD_MB_PER_USER * 1024 * 1024
+                if current_bytes + estimated_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail=f"Daily upload volume limit exceeded ({settings.MAX_DAILY_UPLOAD_MB_PER_USER} MB per 24 hours)."
+                    )
+
+        reservation_id = uuid.uuid4()
+        _active_upload_reservations[reservation_id] = (user_id, now, max(0, estimated_bytes))
+        return reservation_id
+
+def validate_upload_quota(reservation_id: Optional[UUID], user_id: UUID, actual_bytes: int):
+    """
+    Validates that the upload does not exceed the volume quota with actual extracted/written bytes.
+    Does not finalize yet; call before database commit.
+    """
+    now = time.time()
+    cutoff = now - 86400.0
+    with _upload_history_lock:
+        if settings.MAX_DAILY_UPLOAD_MB_PER_USER is not None and settings.MAX_DAILY_UPLOAD_MB_PER_USER >= 0:
+            completed = [e for e in _user_daily_upload_history.get(user_id, []) if e[0] >= cutoff]
+            active_other = [
+                (ts, sz) for rid, (uid, ts, sz) in _active_upload_reservations.items()
+                if uid == user_id and rid != reservation_id and ts >= cutoff
+            ]
+            current_bytes = sum(e[1] for e in completed) + sum(e[1] for e in active_other)
+            max_bytes = settings.MAX_DAILY_UPLOAD_MB_PER_USER * 1024 * 1024
+            if current_bytes + actual_bytes > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Daily upload volume limit exceeded ({settings.MAX_DAILY_UPLOAD_MB_PER_USER} MB per 24 hours)."
+                )
+
+def finalize_upload_quota(reservation_id: Optional[UUID], user_id: UUID, actual_bytes: int):
+    """
+    Converts an in-flight reservation into a permanent completed upload record.
+    Must be called after successful database commit.
+    """
+    now = time.time()
+    with _upload_history_lock:
+        if reservation_id:
+            _active_upload_reservations.pop(reservation_id, None)
+        if user_id not in _user_daily_upload_history:
+            _user_daily_upload_history[user_id] = []
+        _user_daily_upload_history[user_id].append((now, actual_bytes))
+
+def release_upload_reservation(reservation_id: Optional[UUID]):
+    """Releases an in-flight reservation on failure or abort."""
+    if not reservation_id:
+        return
+    with _upload_history_lock:
+        _active_upload_reservations.pop(reservation_id, None)
 
 def check_user_daily_upload_cap(user_id: UUID, file_size: int = 0):
     """
     Validates user against MAX_DAILY_UPLOADS_PER_USER and MAX_DAILY_UPLOAD_MB_PER_USER.
-    Prunes records older than 24 hours.
+    Prunes records older than 24 hours and evicts empty user histories.
+    Thread-safe under _upload_history_lock.
     """
     now = time.time()
     cutoff = now - 86400.0
+    with _upload_history_lock:
+        if (
+            now - _last_upload_cleanup > 60.0
+            or len(_user_daily_upload_history) >= MAX_UPLOAD_TRACKED_USERS
+        ):
+            _cleanup_expired_upload_records_under_lock(now)
 
-    history = _user_daily_upload_history.get(user_id, [])
-    history = [entry for entry in history if entry[0] >= cutoff]
-    _user_daily_upload_history[user_id] = history
+        history = _user_daily_upload_history.get(user_id, [])
+        history = [entry for entry in history if entry[0] >= cutoff]
+        if history:
+            _user_daily_upload_history[user_id] = history
+        elif user_id in _user_daily_upload_history:
+            del _user_daily_upload_history[user_id]
 
-    if settings.MAX_DAILY_UPLOADS_PER_USER is not None and settings.MAX_DAILY_UPLOADS_PER_USER >= 0:
-        if len(history) >= settings.MAX_DAILY_UPLOADS_PER_USER:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Daily upload request limit exceeded ({settings.MAX_DAILY_UPLOADS_PER_USER} uploads per 24 hours)."
-            )
+        active = [
+            (ts, sz) for (uid, ts, sz) in _active_upload_reservations.values()
+            if uid == user_id and ts >= cutoff
+        ]
 
-    if settings.MAX_DAILY_UPLOAD_MB_PER_USER is not None and settings.MAX_DAILY_UPLOAD_MB_PER_USER >= 0:
-        current_bytes = sum(entry[1] for entry in history)
-        max_bytes = settings.MAX_DAILY_UPLOAD_MB_PER_USER * 1024 * 1024
-        if current_bytes + file_size > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Daily upload volume limit exceeded ({settings.MAX_DAILY_UPLOAD_MB_PER_USER} MB per 24 hours)."
-            )
+        if settings.MAX_DAILY_UPLOADS_PER_USER is not None and settings.MAX_DAILY_UPLOADS_PER_USER >= 0:
+            if len(history) + len(active) >= settings.MAX_DAILY_UPLOADS_PER_USER:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Daily upload request limit exceeded ({settings.MAX_DAILY_UPLOADS_PER_USER} uploads per 24 hours)."
+                )
+
+        if settings.MAX_DAILY_UPLOAD_MB_PER_USER is not None and settings.MAX_DAILY_UPLOAD_MB_PER_USER >= 0:
+            current_bytes = sum(entry[1] for entry in history) + sum(e[1] for e in active)
+            max_bytes = settings.MAX_DAILY_UPLOAD_MB_PER_USER * 1024 * 1024
+            if current_bytes + file_size > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Daily upload volume limit exceeded ({settings.MAX_DAILY_UPLOAD_MB_PER_USER} MB per 24 hours)."
+                )
 
 def record_user_upload(user_id: UUID, file_size: int = 0):
-    """Records a completed upload for the daily rate limiter."""
+    """Records a completed upload for the daily rate limiter. Thread-safe."""
     now = time.time()
-    if user_id not in _user_daily_upload_history:
-        _user_daily_upload_history[user_id] = []
-    _user_daily_upload_history[user_id].append((now, file_size))
+    with _upload_history_lock:
+        if user_id not in _user_daily_upload_history:
+            _user_daily_upload_history[user_id] = []
+        _user_daily_upload_history[user_id].append((now, file_size))
 
 def reset_upload_limits():
-    """Helper for tests to reset in-memory history."""
-    _user_daily_upload_history.clear()
+    """Helper for tests to reset in-memory history and active reservations."""
+    global _last_upload_cleanup
+    with _upload_history_lock:
+        _user_daily_upload_history.clear()
+        _active_upload_reservations.clear()
+        _last_upload_cleanup = 0.0
 
 def check_volume_capacity(upload_path: str):
     """
@@ -228,9 +396,6 @@ def upload_files(
     # Verify project ownership
     project = check_project_ownership(db, project_id, current_user.id)
 
-    # Check daily upload rate limits for user
-    check_user_daily_upload_cap(current_user.id)
-
     # Setup safe base directory path for uploads
     base_upload_path = os.path.abspath(settings.UPLOAD_DIR)
     os.makedirs(base_upload_path, exist_ok=True)
@@ -251,10 +416,6 @@ def upload_files(
     # Check user storage quota (with incoming size estimate)
     check_user_total_storage_cap(db, current_user.id, incoming_bytes=incoming_size_estimate)
 
-    project_upload_dir = os.path.abspath(os.path.join(base_upload_path, str(project_id)))
-    os.makedirs(project_upload_dir, exist_ok=True)
-    project_upload_dir_real = os.path.realpath(project_upload_dir)
-
     filename = file.filename or "upload"
     _, ext = os.path.splitext(filename.lower())
     ext_clean = ext.lstrip(".")
@@ -269,8 +430,17 @@ def upload_files(
             detail=f"File extension '{ext_clean}' is not allowed. Supported: {settings.ALLOWED_EXTENSIONS}"
         )
 
+    # Atomic quota reservation before processing files
+    reservation_id = reserve_upload_quota(current_user.id, incoming_size_estimate)
+    upload_committed = False
+
+    project_upload_dir = os.path.abspath(os.path.join(base_upload_path, str(project_id)))
+    os.makedirs(project_upload_dir, exist_ok=True)
+    project_upload_dir_real = os.path.realpath(project_upload_dir)
+
     saved_files: List[DBFile] = []
     created_disk_paths: List[str] = []
+    created_dirs: List[str] = []
     skipped: Dict[str, int] = {
         "junk_dir": 0,
         "unsupported": 0,
@@ -468,7 +638,19 @@ def upload_files(
                         curr_p = p_parent
 
                     if dir_path not in seen_dirs:
-                        os.makedirs(dir_path, exist_ok=True)
+                        # Track newly created directories to clean them up on failure
+                        curr_dir = dir_path
+                        new_dirs = []
+                        while curr_dir and curr_dir != project_upload_dir_real and len(curr_dir) > len(project_upload_dir_real):
+                            if not os.path.exists(curr_dir):
+                                new_dirs.append(curr_dir)
+                            else:
+                                break
+                            curr_dir = os.path.dirname(curr_dir)
+                        for d in reversed(new_dirs):
+                            os.makedirs(d, exist_ok=True)
+                            if d not in created_dirs:
+                                created_dirs.append(d)
                         seen_dirs.add(dir_path)
 
                     # Track whether file existed before this upload request
@@ -560,9 +742,21 @@ def upload_files(
                     )
                     saved_files.append(db_file)
 
+            total_uploaded_bytes = sum(getattr(f, "size", 0) for f in saved_files)
+
+            # Enforce user total cumulative storage limit with actual extracted size before commit
+            check_user_total_storage_cap(db, current_user.id, incoming_bytes=total_uploaded_bytes)
+
+            # Enforce daily volume quota before commit
+            validate_upload_quota(reservation_id, current_user.id, total_uploaded_bytes)
+
             if saved_files:
                 db.add_all(saved_files)
             db.commit()
+
+            # Finalize quota record after successful commit
+            finalize_upload_quota(reservation_id, current_user.id, total_uploaded_bytes)
+            upload_committed = True
 
         except HTTPException:
             db.rollback()
@@ -572,6 +766,12 @@ def upload_files(
                         os.remove(p)
                     except Exception:
                         pass
+            for d in reversed(created_dirs):
+                try:
+                    if d.startswith(project_upload_dir_real + os.sep) and os.path.isdir(d):
+                        os.rmdir(d)
+                except Exception:
+                    pass
             raise
         except zipfile.BadZipFile:
             db.rollback()
@@ -581,6 +781,12 @@ def upload_files(
                         os.remove(p)
                     except Exception:
                         pass
+            for d in reversed(created_dirs):
+                try:
+                    if d.startswith(project_upload_dir_real + os.sep) and os.path.isdir(d):
+                        os.rmdir(d)
+                except Exception:
+                    pass
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="The uploaded file is not a valid ZIP archive."
@@ -593,6 +799,12 @@ def upload_files(
                         os.remove(p)
                     except Exception:
                         pass
+            for d in reversed(created_dirs):
+                try:
+                    if d.startswith(project_upload_dir_real + os.sep) and os.path.isdir(d):
+                        os.rmdir(d)
+                except Exception:
+                    pass
             logger.exception("ZIP extraction failed for project %s: %s", project_id, e)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -604,33 +816,46 @@ def upload_files(
                     os.remove(temp_zip_path)
                 except Exception:
                     pass
+            if reservation_id and not upload_committed:
+                release_upload_reservation(reservation_id)
     else:
-        # Handle single file upload — stream body and enforce size limit
-        safe_filename = os.path.basename(filename.replace("\\", "/"))
-        target_path = os.path.realpath(os.path.join(project_upload_dir, safe_filename))
+        # Handle single file upload — safe staging, body streaming, and atomic replacement
+        temp_stage_path = None
         try:
-            common = os.path.commonpath([target_path, project_upload_dir_real])
-        except ValueError:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename")
-        if common != project_upload_dir_real or not target_path.startswith(project_upload_dir_real + os.sep):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid target filename")
+            safe_filename = os.path.basename(filename.replace("\\", "/"))
+            target_path = os.path.realpath(os.path.join(project_upload_dir, safe_filename))
+            try:
+                common = os.path.commonpath([target_path, project_upload_dir_real])
+            except ValueError:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename")
+            if common != project_upload_dir_real or not target_path.startswith(project_upload_dir_real + os.sep):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid target filename")
 
-        bytes_written = 0
-        try:
-            with open(target_path, "wb") as f:
+            temp_stage_fd, temp_stage_path = tempfile.mkstemp(
+                prefix=f"stage_{uuid.uuid4().hex}_",
+                dir=project_upload_dir_real
+            )
+            os.close(temp_stage_fd)
+
+            bytes_written = 0
+            with open(temp_stage_path, "wb") as f:
                 while True:
                     chunk = file.file.read(65536)
                     if not chunk:
                         break
                     bytes_written += len(chunk)
                     if bytes_written > max_bytes:
-                        f.close()
-                        os.remove(target_path)
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                             detail="Upload too large"
                         )
                     f.write(chunk)
+
+            # Enforce cumulative user storage cap with actual written bytes before commit
+            check_user_total_storage_cap(db, current_user.id, incoming_bytes=bytes_written)
+
+            # Enforce daily volume quota before commit
+            validate_upload_quota(reservation_id, current_user.id, bytes_written)
 
             rel_filepath = safe_filename
             lang = detect_language(safe_filename)
@@ -642,23 +867,53 @@ def upload_files(
                 language=lang,
                 size=bytes_written
             )
-            db.add(db_file)
-            db.commit()
-            db.refresh(db_file)
-            saved_files.append(db_file)
+
+            existed_before = os.path.exists(target_path)
+            backup_path = None
+            if existed_before:
+                backup_path = f"{target_path}.bak_{uuid.uuid4().hex}"
+                shutil.copy2(target_path, backup_path)
+
+            os.replace(temp_stage_path, target_path)
+
+            try:
+                db.add(db_file)
+                db.commit()
+                # Commit succeeded: finalize quota and mark committed immediately
+                finalize_upload_quota(reservation_id, current_user.id, bytes_written)
+                upload_committed = True
+                if backup_path and os.path.exists(backup_path):
+                    try:
+                        os.remove(backup_path)
+                    except Exception:
+                        pass
+                saved_files.append(db_file)
+            except Exception:
+                db.rollback()
+                # Restore original file if it existed, otherwise remove created file
+                if existed_before and backup_path and os.path.exists(backup_path):
+                    try:
+                        os.replace(backup_path, target_path)
+                    except Exception:
+                        pass
+                elif not existed_before and os.path.exists(target_path):
+                    try:
+                        os.remove(target_path)
+                    except Exception:
+                        pass
+                raise
+
         except HTTPException:
-            db.rollback()
-            if os.path.exists(target_path):
+            if temp_stage_path and os.path.exists(temp_stage_path):
                 try:
-                    os.remove(target_path)
+                    os.remove(temp_stage_path)
                 except Exception:
                     pass
             raise
         except Exception as e:
-            db.rollback()
-            if os.path.exists(target_path):
+            if temp_stage_path and os.path.exists(temp_stage_path):
                 try:
-                    os.remove(target_path)
+                    os.remove(temp_stage_path)
                 except Exception:
                     pass
             logger.exception("Single-file upload failed for project %s: %s", project_id, e)
@@ -666,6 +921,9 @@ def upload_files(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="An error occurred while saving the file. Please try again."
             )
+        finally:
+            if reservation_id and not upload_committed:
+                release_upload_reservation(reservation_id)
 
     # Refresh saved files to populate ORM fields (only for small sets to avoid thousands of roundtrips)
     if len(saved_files) <= 100:
@@ -674,12 +932,6 @@ def upload_files(
                 db.refresh(f)
             except Exception:
                 pass
-
-    # Record completed upload in daily rate limiter
-    total_uploaded_bytes = sum(getattr(f, "size", 0) for f in saved_files)
-    # Validate volume limit against total bytes just saved
-    check_user_daily_upload_cap(current_user.id, total_uploaded_bytes)
-    record_user_upload(current_user.id, total_uploaded_bytes)
 
     return {
         "accepted": saved_files,
