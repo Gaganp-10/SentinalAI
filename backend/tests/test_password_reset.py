@@ -438,3 +438,276 @@ def test_reset_password_fails_loudly_if_token_version_is_none(client: TestClient
             assert reset_resp.status_code == 500
             assert "has null token_version" in caplog.text
 
+
+# =============================================================================
+# 4. Finding C (SEN-AUTH-03) Regression Tests: Bounded Auth Rate Limiting
+# =============================================================================
+
+def test_forgot_password_ip_limit_short_circuits_email_state(client: TestClient):
+    """
+    Verifies that when the IP rate limit (10/hr) is exceeded on /forgot-password:
+    1. Subsequent requests are rejected with HTTP 429 immediately.
+    2. The email rate-limiter is NOT invoked.
+    3. No new email-keyed records are created in _reset_rate_limit_records.
+    """
+    auth_module.reset_auth_rate_limits()
+    test_ip = "198.51.100.77"
+    headers = {"X-Forwarded-For": test_ip}
+
+    # First 10 requests from this IP with unique emails succeed (200)
+    for i in range(10):
+        resp = client.post("/auth/forgot-password", json={"email": f"allowed_{i}@example.com"}, headers=headers)
+        assert resp.status_code == 200
+
+    # Verify 10 distinct email keys and 1 IP key exist
+    assert f"ip:{test_ip}" in auth_module._reset_rate_limit_records
+    assert len(auth_module._reset_rate_limit_records[f"ip:{test_ip}"]) == 10
+    for i in range(10):
+        assert f"email:allowed_{i}@example.com" in auth_module._reset_rate_limit_records
+
+    # 11th request from same IP with a new email must fail fast with 429
+    resp11 = client.post("/auth/forgot-password", json={"email": "blocked_victim@example.com"}, headers=headers)
+    assert resp11.status_code == 429
+    assert "Too many password reset requests" in resp11.json()["detail"]
+
+    # CRITICAL: The new email key must NOT have been created in _reset_rate_limit_records
+    assert "email:blocked_victim@example.com" not in auth_module._reset_rate_limit_records
+
+    # Send 5 more requests with distinct emails; none should create keys
+    for i in range(5):
+        resp = client.post("/auth/forgot-password", json={"email": f"never_stored_{i}@example.com"}, headers=headers)
+        assert resp.status_code == 429
+        assert f"email:never_stored_{i}@example.com" not in auth_module._reset_rate_limit_records
+
+    # Total entries in _reset_rate_limit_records must remain exactly 11 (1 IP + 10 initial emails)
+    assert len(auth_module._reset_rate_limit_records) == 11
+    auth_module.reset_auth_rate_limits()
+
+
+def test_auth_rate_limit_timestamp_list_bounded(client: TestClient):
+    """
+    Verifies that repeatedly hitting a rate-limited endpoint does NOT grow the
+    underlying timestamp list beyond the configured limit.
+    """
+    auth_module.reset_auth_rate_limits()
+    test_ip = "198.51.100.88"
+    headers = {"X-Forwarded-For": test_ip}
+    test_email = "bounded_test@example.com"
+
+    # Send 25 requests from the same IP with the same email
+    for _ in range(25):
+        client.post("/auth/forgot-password", json={"email": test_email}, headers=headers)
+
+    # IP limit is 10; timestamp list must NOT exceed 10
+    ip_records = auth_module._reset_rate_limit_records.get(f"ip:{test_ip}", [])
+    assert len(ip_records) == 10
+
+    # Email limit is 3; timestamp list must NOT exceed 3
+    email_records = auth_module._reset_rate_limit_records.get(f"email:{test_email}", [])
+    assert len(email_records) == 3
+
+    auth_module.reset_auth_rate_limits()
+
+
+def test_auth_rate_limit_expired_records_cleanup(client: TestClient):
+    """
+    Verifies that periodic cleanup purges expired keys from both
+    _reset_rate_limit_records and _login_failures under lock.
+    """
+    import time
+    auth_module.reset_auth_rate_limits()
+
+    now = time.time()
+    # Pre-populate expired rate limit records (> 3600s ago)
+    for i in range(10):
+        auth_module._reset_rate_limit_records[f"email:stale_{i}@example.com"] = [now - 4000.0]
+    auth_module._reset_rate_limit_records["login:ip:10.0.0.1"] = [now - 400.0]  # login window is 300s
+
+    # Pre-populate expired login failures (> 900s ago)
+    for i in range(5):
+        auth_module._login_failures[(f"stale_user_{i}", "10.0.0.2")] = [now - 1200.0]
+
+    assert len(auth_module._reset_rate_limit_records) == 11
+    assert len(auth_module._login_failures) == 5
+
+    # Force cleanup trigger by resetting _last_auth_cleanup to 0
+    auth_module._last_auth_cleanup = 0.0
+
+    # Make a request that triggers _check_and_record_rate_limit
+    test_ip = "198.51.100.99"
+    resp = client.post(
+        "/auth/forgot-password",
+        json={"email": "fresh_active@example.com"},
+        headers={"X-Forwarded-For": test_ip}
+    )
+    assert resp.status_code == 200
+
+    # All 11 expired rate limit keys must have been purged; only the fresh IP and email remain
+    assert len(auth_module._reset_rate_limit_records) == 2
+    assert f"ip:{test_ip}" in auth_module._reset_rate_limit_records
+    assert "email:fresh_active@example.com" in auth_module._reset_rate_limit_records
+    for i in range(10):
+        assert f"email:stale_{i}@example.com" not in auth_module._reset_rate_limit_records
+    assert "login:ip:10.0.0.1" not in auth_module._reset_rate_limit_records
+
+    # All 5 expired login failure tuples must have been purged
+    assert len(auth_module._login_failures) == 0
+
+    auth_module.reset_auth_rate_limits()
+
+
+def test_auth_rate_limit_capacity_ceiling_rejection(client: TestClient, monkeypatch):
+    """
+    Verifies that when _reset_rate_limit_records reaches MAX_AUTH_RATE_LIMIT_RECORDS:
+    1. Untracked keys are safely rejected with HTTP 429 (fail-closed) without allocating memory.
+    2. Unexpired tracked records are NEVER evicted to accommodate untracked keys.
+    3. Existing tracked keys continue to be processed normally up to their limits.
+    """
+    import time
+    auth_module.reset_auth_rate_limits()
+
+    # Set a small test capacity limit
+    monkeypatch.setattr(auth_module, "MAX_AUTH_RATE_LIMIT_RECORDS", 5)
+
+    now = time.time()
+    # Populate exactly 5 active, unexpired keys
+    for i in range(5):
+        auth_module._reset_rate_limit_records[f"ip:10.0.0.{i}"] = [now - 10.0]
+
+    assert len(auth_module._reset_rate_limit_records) == 5
+
+    # Request from an untracked IP at capacity must fail closed with 429
+    resp = client.post(
+        "/auth/forgot-password",
+        json={"email": "untracked@example.com"},
+        headers={"X-Forwarded-For": "198.51.100.200"}
+    )
+    assert resp.status_code == 429
+    assert "Too many password reset requests" in resp.json()["detail"]
+
+    # Table size must NOT have expanded beyond capacity
+    assert len(auth_module._reset_rate_limit_records) == 5
+    assert "ip:198.51.100.200" not in auth_module._reset_rate_limit_records
+    assert "email:untracked@example.com" not in auth_module._reset_rate_limit_records
+
+    # Existing tracked record must still be intact (never evicted)
+    assert "ip:10.0.0.0" in auth_module._reset_rate_limit_records
+
+    auth_module.reset_auth_rate_limits()
+
+
+def test_login_failures_capacity_ceiling_and_tracked_entry_preservation(client: TestClient, monkeypatch):
+    """
+    Verifies that when _login_failures reaches MAX_LOGIN_FAILURES:
+    1. Untracked (account, IP) combinations do not expand the dictionary beyond capacity.
+    2. Active failure records are NEVER evicted, preserving brute-force / progressive-delay state.
+    3. Tracked entries continue to enforce progressive delay without weakening security.
+    """
+    import time
+    auth_module.reset_auth_rate_limits()
+
+    # Set test capacity ceiling for login failures
+    monkeypatch.setattr(auth_module, "MAX_LOGIN_FAILURES", 5)
+
+    now = time.time()
+    tracked_ip = "198.51.100.10"
+    # Pre-populate exactly 5 tracked accounts, each with 5 failures and latest at now (delay is 4s)
+    for i in range(5):
+        auth_module._login_failures[(f"tracked_user_{i}", tracked_ip)] = [now - 10.0, now - 5.0, now - 2.0, now - 1.0, now]
+
+    assert len(auth_module._login_failures) == 5
+
+    # A failed login from an untracked account/IP at capacity must return 400 without expanding table
+    res_untracked = client.post(
+        "/api/auth/login",
+        json={"username": "untracked_attacker", "password": "wrongpassword"},
+        headers={"X-Forwarded-For": "198.51.100.22"}
+    )
+    assert res_untracked.status_code == 400
+    assert len(auth_module._login_failures) == 5
+    assert ("untracked_attacker", "198.51.100.22") not in auth_module._login_failures
+
+    # Tracked records must NOT have been evicted to make room
+    for i in range(5):
+        assert (f"tracked_user_{i}", tracked_ip) in auth_module._login_failures
+
+    # The tracked user still has progressive delay enforced (HTTP 429)
+    res_tracked = client.post(
+        "/api/auth/login",
+        json={"username": "tracked_user_0", "password": "wrongpassword"},
+        headers={"X-Forwarded-For": tracked_ip}
+    )
+    assert res_tracked.status_code == 429
+    assert "Progressive delay active" in res_tracked.json()["detail"]
+
+    auth_module.reset_auth_rate_limits()
+
+
+def test_login_failures_timestamp_list_bounded(client: TestClient):
+    """
+    Verifies that repeated login failures for the same (account, IP) tuple
+    are bounded to at most 10 timestamps, preventing list growth.
+    """
+    import time
+    auth_module.reset_auth_rate_limits()
+
+    test_ip = "198.51.100.33"
+    account = "bounded_fail_account"
+    tuple_key = (account, test_ip)
+
+    # Pre-populate 10 failures
+    now = time.time()
+    auth_module._login_failures[tuple_key] = [now - 90.0 + i for i in range(10)]
+    assert len(auth_module._login_failures[tuple_key]) == 10
+
+    # Trigger another failure while bypassing delay check (last failure was 81s ago)
+    res = client.post(
+        "/api/auth/login",
+        json={"username": account, "password": "wrongpassword"},
+        headers={"X-Forwarded-For": test_ip}
+    )
+    assert res.status_code == 400
+
+    # Must still be capped at 10 items
+    assert len(auth_module._login_failures[tuple_key]) == 10
+
+    auth_module.reset_auth_rate_limits()
+
+
+def test_login_failures_normal_flow_and_pop_on_success(client: TestClient, db):
+    """
+    Verifies that normal progressive delay works as expected and that
+    a successful login cleanly pops the failure record from _login_failures.
+    """
+    import time
+    auth_module.reset_auth_rate_limits()
+
+    # Create test user
+    client.post("/auth/signup", json={
+        "username": "pop_user",
+        "email": "pop_user@example.com",
+        "password": "CorrectPassword123!"
+    })
+
+    test_ip = "198.51.100.44"
+    headers = {"X-Forwarded-For": test_ip}
+    tuple_key = ("pop_user", test_ip)
+
+    # Send 2 failed logins
+    for _ in range(2):
+        res = client.post("/api/auth/login", json={"username": "pop_user", "password": "badpassword"}, headers=headers)
+        assert res.status_code == 400
+
+    assert len(auth_module._login_failures.get(tuple_key, [])) == 2
+
+    # Successful login must pop failure history
+    res_success = client.post(
+        "/api/auth/login",
+        json={"username": "pop_user", "password": "CorrectPassword123!"},
+        headers=headers
+    )
+    assert res_success.status_code == 200
+    assert tuple_key not in auth_module._login_failures
+
+    auth_module.reset_auth_rate_limits()
+

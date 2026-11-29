@@ -43,29 +43,82 @@ logger = logging.getLogger(__name__)
 _reset_rate_limit_lock = threading.Lock()
 _reset_rate_limit_records: dict[str, list[float]] = {}
 _login_failures: dict[tuple[str, str], list[float]] = {}
+_last_auth_cleanup: float = 0.0
+MAX_AUTH_RATE_LIMIT_RECORDS: int = 10000
+MAX_LOGIN_FAILURES: int = 10000
+
+def _cleanup_expired_auth_records_under_lock(now: float):
+    """
+    Cleans expired rate-limit records and login failure entries.
+    Must be called while holding _reset_rate_limit_lock.
+    """
+    global _last_auth_cleanup
+    # Prune expired rate limit records (max window is 3600s, login window is 300s)
+    stale_keys = [
+        k for k, timestamps in _reset_rate_limit_records.items()
+        if not timestamps or timestamps[-1] <= now - (300.0 if k.startswith("login:") else 3600.0)
+    ]
+    for k in stale_keys:
+        del _reset_rate_limit_records[k]
+
+    # Prune expired login failures (window is 900s)
+    stale_failures = [
+        k for k, timestamps in _login_failures.items()
+        if not timestamps or timestamps[-1] <= now - 900.0
+    ]
+    for k in stale_failures:
+        del _login_failures[k]
+
+    _last_auth_cleanup = now
 
 def _check_and_record_rate_limit(key: str, limit: int, window_seconds: int = 3600) -> bool:
     """
     Checks if `key` has exceeded `limit` attempts within `window_seconds`.
-    Always records the attempt regardless of whether the limit is exceeded.
+    Maintains bounded in-memory state:
+      - Periodically prunes expired records and login failures.
+      - Enforces a hard capacity ceiling to prevent memory exhaustion from untracked keys.
+      - Bounding timestamp lists so rejected attempts do not cause unbounded memory growth.
     Returns True if allowed, False if exceeded.
     """
     now = time.time()
     cutoff = now - window_seconds
+    global _last_auth_cleanup
     with _reset_rate_limit_lock:
+        # Periodic pruning every 60s or when either table reaches capacity
+        if (
+            now - _last_auth_cleanup > 60.0
+            or len(_reset_rate_limit_records) >= MAX_AUTH_RATE_LIMIT_RECORDS
+            or len(_login_failures) >= MAX_LOGIN_FAILURES
+        ):
+            _cleanup_expired_auth_records_under_lock(now)
+
+        # Reject untracked keys when table is at capacity after cleanup (do not evict unexpired records)
+        if key not in _reset_rate_limit_records and len(_reset_rate_limit_records) >= MAX_AUTH_RATE_LIMIT_RECORDS:
+            key_type = key.split(":", 1)[0] if ":" in key else "unknown"
+            logger.warning(
+                "Auth rate limiter capacity reached with unexpired records; rejecting untracked %s key",
+                key_type
+            )
+            return False
+
         existing = [ts for ts in _reset_rate_limit_records.get(key, []) if ts > cutoff]
+
+        # If key has already reached or exceeded the limit, reject without growing list
+        if len(existing) >= limit:
+            _reset_rate_limit_records[key] = existing
+            return False
+
         existing.append(now)
         _reset_rate_limit_records[key] = existing
-        # If count strictly exceeds limit (the current attempt makes it > limit)
-        if len(existing) > limit:
-            return False
         return True
 
 def reset_auth_rate_limits():
     """Helper for unit tests to reset in-memory auth rate limit state."""
+    global _last_auth_cleanup
     with _reset_rate_limit_lock:
         _reset_rate_limit_records.clear()
         _login_failures.clear()
+        _last_auth_cleanup = 0.0
 
 def get_trusted_proxy_networks() -> list:
     """
@@ -359,7 +412,7 @@ def login(login_data: LoginRequest, request: Request, db: Session = Depends(get_
 
     # 2. Account-level rate limiting across multiple IPs
     if not _check_and_record_rate_limit(f"login:account:{norm_account}", limit=settings.AUTH_RATE_LIMIT_LOGIN_PER_ACCOUNT, window_seconds=300):
-        logger.warning("Rate limit exceeded for account '%s' from IP %s", norm_account, client_ip)
+        logger.warning("Rate limit exceeded from IP %s: too many login attempts for account", client_ip)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts for this account. Please try again later."
@@ -377,8 +430,8 @@ def login(login_data: LoginRequest, request: Request, db: Session = Depends(get_
                 if elapsed < delay:
                     remaining = delay - elapsed
                     logger.warning(
-                        "Progressive delay active for account '%s' from IP '%s' (failure count %d). Remaining wait: %.1fs",
-                        norm_account, client_ip, fail_count, remaining
+                        "Progressive delay active from IP '%s' (failure count %d). Remaining wait: %.1fs",
+                        client_ip, fail_count, remaining
                     )
                     raise HTTPException(
                         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -392,13 +445,30 @@ def login(login_data: LoginRequest, request: Request, db: Session = Depends(get_
     
     if not user or not user.hashed_password or not verify_password(login_data.password, user.hashed_password):
         with _reset_rate_limit_lock:
-            cur = [ts for ts in _login_failures.get((norm_account, client_ip), []) if ts > now - 900]
-            cur.append(now)
-            _login_failures[(norm_account, client_ip)] = cur
-            fail_count = len(cur)
+            # Trigger periodic cleanup if needed or when table reaches capacity
+            if (
+                now - _last_auth_cleanup > 60.0
+                or len(_login_failures) >= MAX_LOGIN_FAILURES
+                or len(_reset_rate_limit_records) >= MAX_AUTH_RATE_LIMIT_RECORDS
+            ):
+                _cleanup_expired_auth_records_under_lock(now)
+
+            tuple_key = (norm_account, client_ip)
+            if tuple_key in _login_failures or len(_login_failures) < MAX_LOGIN_FAILURES:
+                cur = [ts for ts in _login_failures.get(tuple_key, []) if ts > now - 900]
+                # Bound timestamp list length to prevent memory creep (10 is sufficient for progressive delay max cap)
+                cur = (cur[-9:] if len(cur) >= 10 else cur) + [now]
+                _login_failures[tuple_key] = cur
+                fail_count = len(cur)
+            else:
+                logger.warning(
+                    "Login failures tracking capacity reached (%d records); skipping progressive delay tracking for untracked account",
+                    MAX_LOGIN_FAILURES
+                )
+                fail_count = 1
         logger.warning(
-            "Login failed for account '%s' from IP '%s' (consecutive failures: %d)",
-            norm_account, client_ip, fail_count
+            "Login failed from IP '%s' (consecutive failures: %d)",
+            client_ip, fail_count
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -641,12 +711,14 @@ def forgot_password(
     normalized_email = body.email.strip().lower()
 
     # Rate limiting: 10 per IP per hour, 3 per email per hour.
-    # Note: attempts are recorded against both IP and email regardless of whether
-    # the email corresponds to a registered account.
-    ip_allowed = _check_and_record_rate_limit(f"ip:{client_ip}", limit=10, window_seconds=3600)
-    email_allowed = _check_and_record_rate_limit(f"email:{normalized_email}", limit=3, window_seconds=3600)
+    # Enforce IP rate limit first to avoid allocating or evaluating email-key state for blocked clients
+    if not _check_and_record_rate_limit(f"ip:{client_ip}", limit=10, window_seconds=3600):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many password reset requests. Please try again later.",
+        )
 
-    if not ip_allowed or not email_allowed:
+    if not _check_and_record_rate_limit(f"email:{normalized_email}", limit=3, window_seconds=3600):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many password reset requests. Please try again later.",
