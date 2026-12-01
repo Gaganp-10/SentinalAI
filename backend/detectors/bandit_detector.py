@@ -8,6 +8,8 @@ from typing import List
 from backend.detectors.schema import Finding
 from backend.detectors.process_runner import run_scanner_subprocess
 
+logger = logging.getLogger(__name__)
+
 # Pattern Bandit uses: each line in the `code` field is prefixed with
 # "<line_number><one mandatory space><code_indentation><code>"
 # e.g. "3     cursor = ..."  →  line number "3", separator " " (one space),
@@ -113,15 +115,18 @@ class BanditDetector:
         # Check if bandit is available on the system PATH
         self.is_available = shutil.which("bandit") is not None
 
-    def scan(self, project_dir: str) -> List[Finding]:
+    def scan(self, project_dir: str, timeout_seconds: int = None, scan_id: str = None) -> List[Finding]:
         if not self.is_available:
             logger.warning("Bandit CLI is not installed or not in PATH. Skipping Bandit scan.")
             return []
 
         try:
-            # Run bandit with process group isolation and timeout
+            # Run bandit with process group isolation, sanitized environment and
+            # an explicit timeout propagated from the orchestrator.
             result = run_scanner_subprocess(
-                ["bandit", "-r", project_dir, "-f", "json", "-q"]
+                ["bandit", "-r", project_dir, "-f", "json", "-q"],
+                timeout_seconds=timeout_seconds,
+                scan_id=scan_id,
             )
             
             output_str = result.stdout.strip()
@@ -187,7 +192,9 @@ class BanditDetector:
                 findings.append(finding)
                 
             return findings
-            
+
+        except TimeoutError:
+            raise
         except Exception as e:
             logger.error(f"Error executing Bandit: {e}")
             return []

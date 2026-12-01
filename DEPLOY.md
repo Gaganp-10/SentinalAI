@@ -211,6 +211,9 @@ Because `ALLOW_SIGNUP=false` is enforced in production, create the initial admin
 ### Database Architecture & Schema Migrations
 Database schema creation and column migrations run automatically and idempotently on backend startup via `backend/database/migration.py` using SQLAlchemy reflection and direct SQL. No external migration framework (such as Alembic) is used.
 
+### Single-Worker Deployment Requirement
+The backend **must** run in single-worker mode (`uvicorn ... --workers 1`, `WEB_CONCURRENCY=1`, enforced in `backend/Dockerfile` and `docker-compose.prod.yml`). Active scan worker tracking, scanner subprocess cancellation registries, and startup orphaned-scan recovery (`sweep_orphaned_scans`) are process-local; starting with `WEB_CONCURRENCY > 1` or `--workers > 1` is unsupported and blocked at startup when detectable.
+
 ---
 
 ## 2. Updating & Deploying New Versions

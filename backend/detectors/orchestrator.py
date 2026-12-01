@@ -1,6 +1,6 @@
 import os
+import inspect
 import logging
-import concurrent.futures
 from collections import defaultdict
 from typing import List, Dict, Set, Optional
 from backend.detectors.schema import Finding, DetectorError
@@ -14,7 +14,6 @@ from backend.parser.language_detect import detect_language
 logger = logging.getLogger(__name__)
 
 SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
-
 
 def candidate_fix_score(f: Finding) -> tuple:
     """
@@ -44,15 +43,34 @@ class Orchestrator:
         self.warnings: List[str] = []
         self.engines_run: List[str] = []
 
-    def scan_project(self, project_dir: str, engine_timeout: Optional[int] = None) -> List[Finding]:
+    def scan_project(
+        self,
+        project_dir: str,
+        engine_timeout: Optional[int] = None,
+        scan_id: Optional[str] = None
+    ) -> List[Finding]:
         """
         Scan the project directory. Each engine runs with an optional per-engine timeout.
-        A timed-out engine is excluded from engines_run and a warning is added; the scan
-        proceeds with the remaining engines and completes with status 'completed' + warnings.
-        
+
+        Timeout strategy
+        ----------------
+        All scanner engines (Bandit, AST, Semgrep) execute as isolated subprocesses
+        with ``engine_timeout`` propagated directly as ``timeout_seconds`` to
+        ``run_scanner_subprocess``.  When a timeout expires or when the parent scan
+        is cancelled via ``scan_id``, the subprocess (and its entire process group/tree)
+        is terminated immediately by ``process_runner``.
+
+        A timed-out or failed engine is excluded from ``engines_run`` and a warning is
+        appended; the scan proceeds with the remaining engines and completes with
+        status 'completed' + warnings.
+
         Args:
-            project_dir: Absolute path to the project upload directory.
+            project_dir:    Absolute path to the project upload directory.
             engine_timeout: Per-engine timeout in seconds (None = no per-engine limit).
+                            Propagated directly to ``run_scanner_subprocess`` so the
+                            subprocess is killed at exactly this boundary.
+            scan_id:        Optional scan ID for coordinated process registration
+                            and outer timeout cancellation.
         """
         self.warnings = []
         self.engines_run = []
@@ -71,22 +89,37 @@ class Orchestrator:
 
         raw_findings: List[Finding] = []
 
-        def _run_engine(name: str, fn, *args):
-            """Run a single engine with optional per-engine timeout. Returns (findings, timed_out)."""
-            if engine_timeout is None:
-                return fn(*args), False
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                fut = ex.submit(fn, *args)
-                try:
-                    return fut.result(timeout=engine_timeout), False
-                except concurrent.futures.TimeoutError:
-                    return [], True
+        def _run_external_engine(name: str, fn, *args):
+            """
+            Run an external scanner engine (Bandit/AST/Semgrep).  The timeout is enforced
+            at the subprocess level by ``run_scanner_subprocess``, which kills the
+            process group/tree when it expires and raises ``TimeoutError``.
+            Returns (findings, timed_out).
+            """
+            from backend.detectors.process_runner import is_scan_cancelled
+            if is_scan_cancelled(scan_id):
+                return [], True
+            call_kwargs = {}
+            target_fn = getattr(fn, "side_effect", None) if callable(getattr(fn, "side_effect", None)) else fn
+            try:
+                params = inspect.signature(target_fn).parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if accepts_var_kw or "timeout_seconds" in params:
+                    call_kwargs["timeout_seconds"] = engine_timeout
+                if accepts_var_kw or "scan_id" in params:
+                    call_kwargs["scan_id"] = scan_id
+            except (ValueError, TypeError):
+                call_kwargs = {"timeout_seconds": engine_timeout}
+            try:
+                return fn(*args, **call_kwargs), False
+            except TimeoutError:
+                return [], True
 
         # 2. Run Bandit & AST linter if Python is present
         if "python" in languages:
             logger.info("Running Bandit linter...")
             try:
-                findings, timed_out = _run_engine("bandit", self.bandit.scan, project_dir)
+                findings, timed_out = _run_external_engine("bandit", self.bandit.scan, project_dir)
                 if timed_out:
                     warn_msg = f"Engine 'bandit' timed out after {engine_timeout}s and was excluded from results."
                     logger.warning(warn_msg)
@@ -101,7 +134,7 @@ class Orchestrator:
             
             logger.info("Running Custom AST linter...")
             try:
-                findings, timed_out = _run_engine("ast", self.ast.scan, project_dir)
+                findings, timed_out = _run_external_engine("ast", self.ast.scan, project_dir)
                 if timed_out:
                     warn_msg = f"Engine 'ast' timed out after {engine_timeout}s and was excluded from results."
                     logger.warning(warn_msg)
@@ -119,7 +152,7 @@ class Orchestrator:
         if languages.intersection(semgrep_languages):
             logger.info("Running Semgrep scanner...")
             try:
-                findings, timed_out = _run_engine("semgrep", self.semgrep.scan, project_dir)
+                findings, timed_out = _run_external_engine("semgrep", self.semgrep.scan, project_dir)
                 if timed_out:
                     warn_msg = f"Engine 'semgrep' timed out after {engine_timeout}s and was excluded from results."
                     logger.warning(warn_msg)

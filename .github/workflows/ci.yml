@@ -57,6 +57,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
 
+      - name: Verify POSIX Process-Group Termination Tests (Linux)
+        env:
+          ENV: test
+          TESTING: "1"
+          DATABASE_URL: postgresql://sentinel:testpassword123@localhost:5432/security_scanner_test
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: 5432
+          POSTGRES_DB: security_scanner_test
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: testpassword123
+          SECRET_KEY: test-secret-key-minimum-32-characters-for-testing-purpose
+        run: |
+          pytest -v -rs backend/tests/test_scanner_timeout_isolation.py -k "posix or descendant_process_tree"
+
       - name: Run Backend Test Suite
         env:
           ENV: test

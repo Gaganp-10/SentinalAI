@@ -3,8 +3,14 @@ import difflib
 import logging
 import re
 from typing import Tuple, Optional
+from openai import APITimeoutError
 from backend.detectors.schema import Finding
-from backend.ai.provider import get_ai_provider, FallbackTemplateProvider
+from backend.ai.provider import (
+    get_ai_provider,
+    FallbackTemplateProvider,
+    is_ai_deadline_expired,
+    mark_ai_call_outcome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +284,11 @@ If replacing insecure deserialization (such as pickle.loads), use safe JSON dese
 Output pure, runnable Python code only.
 """
     try:
+        if is_ai_deadline_expired():
+            mark_ai_call_outcome(timed_out=True, failed=True)
+            logger.warning("AI snippet fix skipped: shared AI deadline exceeded.")
+            return full_file_content, snippet, "", False
+
         if hasattr(provider, "_create_completion"):
             response = provider._create_completion(
                 messages=[
@@ -349,6 +360,9 @@ Output pure, runnable Python code only.
         diff = "".join(diff_list)
         return corrected_file, clean_fix, diff, True
     except Exception as e:
+        err_msg = str(e).lower()
+        is_timeout = isinstance(e, (APITimeoutError, TimeoutError)) or "timeout" in err_msg or "timed out" in err_msg
+        mark_ai_call_outcome(timed_out=is_timeout, failed=True)
         logger.error(f"Error generating AI snippet fix: {e}")
         return full_file_content, snippet, "", False
 
@@ -391,6 +405,10 @@ def generate_patched_code(finding: Finding, full_file_content: str) -> Tuple[str
     type_lower = (finding.type or "").lower()
     # If this is an SQL injection finding whose driver could not be determined, do not auto-apply
     if "sql" in type_lower and not template_auto_fixable:
+        return full_file_content, corrected_snippet or finding.code_snippet or "", "", False, None
+
+    if is_ai_deadline_expired():
+        mark_ai_call_outcome(timed_out=True, failed=True)
         return full_file_content, corrected_snippet or finding.code_snippet or "", "", False, None
 
     provider = get_ai_provider()
