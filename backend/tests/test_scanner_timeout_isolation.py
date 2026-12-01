@@ -597,14 +597,18 @@ class TestOuterScanLifecycle:
         If a worker fails to terminate after outer timeout, run_background_scan
         does NOT mark the scan 'completed' and retains the running status so that
         the concurrency limit cannot be bypassed.
+
+        Also cleans up the lingering worker deterministically before returning so
+        no background daemon thread leaks into subsequent tests.
         """
-        import unittest.mock as mock
-        from backend.api.scans import run_background_scan
+        from backend.api.scans import run_background_scan, is_scan_worker_active
+        from backend.detectors.process_runner import is_scan_cancelled
         from unittest.mock import MagicMock, patch
         from uuid import uuid4
 
         project_id = uuid4()
         scan_id = uuid4()
+        scan_id_str = str(scan_id)
 
         db_state = {"status": "pending"}
         mock_scan = MagicMock()
@@ -617,24 +621,42 @@ class TestOuterScanLifecycle:
         mock_db = MagicMock()
         mock_db.query.return_value.filter.return_value.first.return_value = mock_scan
 
-        # A worker that ignores cancellation and stays alive for 10s
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+
+        # A worker that ignores cancellation until the test releases it
         def stubborn_worker(project_dir, engine_timeout=None, scan_id=None):
-            time.sleep(10)
+            worker_started.set()
+            release_worker.wait(timeout=15.0)
             return MagicMock(), [], [], [], {}
 
         with patch("backend.api.scans.SessionLocal", return_value=mock_db), \
              patch("backend.api.scans._run_scan_engines", side_effect=stubborn_worker), \
              patch("backend.api.scans.settings") as mock_settings:
-            mock_settings.SCAN_TIMEOUT_SECONDS = 1
+            mock_settings.SCAN_TIMEOUT_SECONDS = 0.2
             mock_settings.SCANNER_TIMEOUT_SECONDS = 1
             mock_settings.UPLOAD_DIR = tempfile.gettempdir()
 
-            run_background_scan(project_id, scan_id)
+            try:
+                run_background_scan(project_id, scan_id)
 
-        # Because the worker is still alive, the scan MUST NOT be marked 'completed'
-        assert db_state["status"] == "running", (
-            f"Expected scan status to remain 'running' when worker refuses to die, got: {db_state['status']}"
-        )
+                assert worker_started.is_set()
+                assert is_scan_worker_active(scan_id_str) is True
+                # Because the worker is still alive, the scan MUST NOT be marked 'completed' or 'failed'
+                assert db_state["status"] == "running", (
+                    f"Expected scan status to remain 'running' when worker refuses to die, got: {db_state['status']}"
+                )
+            finally:
+                release_worker.set()
+                deadline = time.monotonic() + 3.0
+                while (
+                    is_scan_worker_active(scan_id_str) or is_scan_cancelled(scan_id_str)
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+        assert is_scan_worker_active(scan_id_str) is False
+        assert is_scan_cancelled(scan_id_str) is False
+        assert db_state["status"] == "failed"
 
     def test_scan_terminal_state_cannot_be_overwritten_by_late_worker(self):
         """
@@ -1378,22 +1400,24 @@ class TestCancellationMarkerPersistence:
             mock_settings.SCANNER_TIMEOUT_SECONDS = 1
             mock_settings.UPLOAD_DIR = tempfile.gettempdir()
 
-            run_background_scan(project_id, scan_id)
+            try:
+                run_background_scan(project_id, scan_id)
 
-            # While worker is still blocked on release_worker, marker MUST persist
-            assert is_scan_cancelled(scan_id_str) is True, (
-                "Cancellation marker must NOT be cleared while stubborn worker is still alive."
-            )
-            assert is_scan_worker_active(scan_id_str) is True
-            assert db_state["status"] == "running"
-
-            # Now allow the stubborn worker to finish
-            release_worker.set()
-
-            # Wait deterministically for worker cleanup
-            deadline = time.monotonic() + 3.0
-            while is_scan_cancelled(scan_id_str) and time.monotonic() < deadline:
-                time.sleep(0.02)
+                assert worker_started.is_set()
+                # While worker is still blocked on release_worker, marker MUST persist
+                assert is_scan_cancelled(scan_id_str) is True, (
+                    "Cancellation marker must NOT be cleared while stubborn worker is still alive."
+                )
+                assert is_scan_worker_active(scan_id_str) is True
+                assert db_state["status"] == "running"
+            finally:
+                # Now allow the stubborn worker to finish and wait deterministically for full cleanup
+                release_worker.set()
+                deadline = time.monotonic() + 3.0
+                while (
+                    is_scan_cancelled(scan_id_str) or is_scan_worker_active(scan_id_str)
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.02)
 
         assert spawn_blocked_after_abandon.get("blocked") is True, (
             "Stubborn worker was able to spawn a new subprocess after cancellation!"
@@ -1402,6 +1426,7 @@ class TestCancellationMarkerPersistence:
             "Cancellation marker must be cleaned up once the stubborn worker finally terminates."
         )
         assert is_scan_worker_active(scan_id_str) is False
+        assert db_state["status"] == "failed"
 
     def test_normal_completion_clears_cancellation_marker(self):
         """
