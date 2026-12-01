@@ -98,6 +98,8 @@ class Settings(BaseSettings):
     # AI Controls
     MAX_AI_EXPLANATIONS_PER_SCAN: int = 10
     MAX_DAILY_COPILOT_CHATS_PER_USER: int = 50
+    AI_TIMEOUT_SECONDS: int = 15
+    AI_TOTAL_TIMEOUT_SECONDS: int = 60
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":

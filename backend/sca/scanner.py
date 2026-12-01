@@ -1,8 +1,9 @@
 import os
 import logging
-from typing import List, Dict, Tuple, Set, Any
+from typing import List, Dict, Tuple, Set, Any, Optional
 
 from backend.detectors.schema import Finding
+from backend.detectors.process_runner import is_scan_cancelled
 from backend.sca.parsers import (
     parse_manifests_in_directory,
     ParsedDependency,
@@ -16,7 +17,8 @@ logger = logging.getLogger(__name__)
 
 def scan_dependencies(
     project_dir: str,
-    client: OSVClient = None
+    client: OSVClient = None,
+    scan_id: Optional[str] = None,
 ) -> Tuple[List[Finding], List[str], Dict[str, int]]:
     """
     Executes Software Composition Analysis (SCA) on the uploaded project manifests.
@@ -28,6 +30,16 @@ def scan_dependencies(
         warnings: List of warning messages (unreachable OSV, unpinned packages, etc.)
         summary: {"checked": N, "failed": F, "not_checked": M, "manifests": K}
     """
+    if scan_id and is_scan_cancelled(scan_id):
+        logger.info("Dependency scan skipped: scan %s already cancelled.", scan_id)
+        return [], ["Dependency scan skipped due to scan cancellation."], {
+            "checked": 0,
+            "failed": 0,
+            "not_checked": 0,
+            "manifests": 0,
+            "cancelled": True,
+        }
+
     if client is None:
         client = OSVClient()
 
@@ -93,7 +105,12 @@ def scan_dependencies(
         for i in range(0, len(unique_queries), MAX_BATCH_SIZE)
     ]
 
+    cancelled = False
     for chunk in chunks:
+        if scan_id and is_scan_cancelled(scan_id):
+            logger.info("Dependency scan aborted between OSV batches: scan %s cancelled.", scan_id)
+            cancelled = True
+            break
         try:
             chunk_result, q_warns = client.query_batch(chunk)
             results_map.update(chunk_result)
@@ -105,7 +122,12 @@ def scan_dependencies(
 
     warnings.extend(chunk_warnings)
 
-    if failed_count > 0 and checked_count == 0:
+    if cancelled:
+        summary["checked"] = checked_count
+        summary["failed"] = failed_count
+        summary["cancelled"] = True
+        warnings.append("Dependency scan cancelled before completion.")
+    elif failed_count > 0 and checked_count == 0:
         # Complete failure
         summary["checked"] = 0
         summary["failed"] = pinned_count
@@ -134,17 +156,23 @@ def scan_dependencies(
         for aid in adv_list:
             all_adv_ids.add(aid)
 
-    # Fetch full advisory records
+    # Fetch full advisory records (skipped when already cancelled; findings still preserved)
     advisories_map: Dict[str, dict] = {}
     if all_adv_ids:
-        try:
-            advs, adv_warns = client.fetch_advisories(all_adv_ids)
-            advisories_map.update(advs)
-            warnings.extend(adv_warns)
-        except Exception as e:
-            warn_msg = f"Failed to fetch advisory details from OSV.dev: {e}"
-            logger.warning(warn_msg)
-            warnings.append(warn_msg)
+        if cancelled or (scan_id and is_scan_cancelled(scan_id)):
+            summary["cancelled"] = True
+            if not cancelled:
+                logger.info("Dependency scan aborted before advisory fetch: scan %s cancelled.", scan_id)
+                warnings.append("Dependency scan cancelled before fetching advisory details.")
+        else:
+            try:
+                advs, adv_warns = client.fetch_advisories(all_adv_ids)
+                advisories_map.update(advs)
+                warnings.extend(adv_warns)
+            except Exception as e:
+                warn_msg = f"Failed to fetch advisory details from OSV.dev: {e}"
+                logger.warning(warn_msg)
+                warnings.append(warn_msg)
 
     # Build findings
     findings: List[Finding] = []

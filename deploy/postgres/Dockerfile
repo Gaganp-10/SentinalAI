@@ -1,8 +1,13 @@
 FROM postgres:15.20-alpine3.24
 
-# Remediate Alpine libxml2 HIGH CVEs (2.13.9-r2 -> >= 2.13.9-r5) without upgrading unrelated packages
-RUN apk upgrade --no-cache libxml2 \
-    && LIBXML2_VER=$(apk info -e -v libxml2 | sed 's/^libxml2-//') \
-    && echo "Installed libxml2 version: ${LIBXML2_VER}" \
-    && CMP=$(apk version -t "${LIBXML2_VER}" "2.13.9-r5") \
-    && test "${CMP}" = "=" -o "${CMP}" = ">"
+# Remediate Alpine libxml2 (2.13.9-r2 -> >= 2.13.9-r5) and OpenSSL
+# (libcrypto3/libssl3 3.5.9-r0 -> >= 3.5.9-r2) HIGH CVEs without upgrading unrelated packages.
+RUN apk upgrade --no-cache libxml2 libcrypto3 libssl3 \
+    && for spec in "libxml2:2.13.9-r5" "libcrypto3:3.5.9-r2" "libssl3:3.5.9-r2"; do \
+        PKG="${spec%%:*}"; \
+        MIN_VER="${spec#*:}"; \
+        VER=$(apk info -e -v "${PKG}" | sed "s/^${PKG}-//"); \
+        echo "Installed ${PKG} version: ${VER}"; \
+        CMP=$(apk version -t "${VER}" "${MIN_VER}"); \
+        test "${CMP}" = "=" -o "${CMP}" = ">"; \
+    done

@@ -1,7 +1,10 @@
 import ast
 import os
 import re
+import sys
+import json
 import logging
+import dataclasses
 from typing import List, Optional
 from backend.detectors.schema import Finding
 
@@ -199,7 +202,11 @@ class ASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 class ASTDetector:
-    def scan(self, project_dir: str) -> List[Finding]:
+    def scan_in_process(self, project_dir: str) -> List[Finding]:
+        """
+        Direct in-process AST scanner execution. Used when executed as an isolated
+        subprocess worker or in lightweight embedded contexts.
+        """
         findings = []
         for root, _, files in os.walk(project_dir):
             for file in files:
@@ -219,3 +226,51 @@ class ASTDetector:
                     except Exception as e:
                         logger.error(f"Error checking AST for {rel_path}: {e}")
         return findings
+
+    def scan(
+        self,
+        project_dir: str,
+        timeout_seconds: Optional[int] = None,
+        scan_id: Optional[str] = None
+    ) -> List[Finding]:
+        """
+        Executes AST scanning inside an isolated subprocess with enforceable
+        timeout and process-tree termination guarantees (identical to Bandit/Semgrep).
+        """
+        from backend.detectors.process_runner import run_scanner_subprocess
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        cmd = [sys.executable, "-m", "backend.detectors.ast_detector", os.path.abspath(project_dir)]
+
+        result = run_scanner_subprocess(
+            cmd,
+            timeout_seconds=timeout_seconds,
+            cwd=repo_root,
+            scan_id=scan_id,
+        )
+
+        if result.returncode != 0:
+            logger.error("AST subprocess failed (exit code %s): %s", result.returncode, result.stderr.strip())
+            return []
+
+        output_str = result.stdout.strip()
+        if not output_str:
+            return []
+
+        try:
+            data = json.loads(output_str)
+            findings = []
+            for item in data:
+                findings.append(Finding(**item))
+            return findings
+        except Exception as e:
+            logger.error("Failed to decode AST scanner output JSON: %s", e)
+            return []
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        target_dir = sys.argv[1]
+        detector = ASTDetector()
+        findings = detector.scan_in_process(target_dir)
+        print(json.dumps([dataclasses.asdict(f) for f in findings]))

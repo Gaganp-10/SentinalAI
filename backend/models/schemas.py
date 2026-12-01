@@ -154,6 +154,7 @@ class DependencySummary(BaseModel):
     failed: int = 0
     not_checked: int = 0
     manifests: int = 0
+    cancelled: Optional[bool] = None
 
 
 class ScanHistoryOut(BaseModel):

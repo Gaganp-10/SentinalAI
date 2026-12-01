@@ -1,6 +1,8 @@
 from fastapi import FastAPI, Request, HTTPException, status
 from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
+import os
+import sys
 import logging
 import json
 import time
@@ -21,20 +23,42 @@ logger = logging.getLogger(__name__)
 def sweep_orphaned_scans(db_session=None):
     """
     Startup sweep: marks any scans left in 'pending' or 'running' state as failed
-    due to server restart, preventing them from hanging permanently.
-    Accepts an optional db_session (useful for testing); defaults to a new SessionLocal().
+    due to server restart, preventing them from hanging permanently and restoring
+    concurrency capacity.
+
+    Single-worker assumption:
+    - Under the supported single-worker deployment model, scans executing in the
+      current process are tracked in ``backend.api.scans._ACTIVE_SCAN_WORKERS``.
+      Any 'pending'/'running' scan not present in that set belongs to a prior
+      application lifecycle and is safely reconciled to 'failed' while preserving
+      existing findings and audit warnings.
+    - Multi-worker deployments would require distributed lease/heartbeat state
+      (out of scope here).
     """
     from backend.models.models import ScanHistory
+    from backend.api.scans import is_scan_worker_active
     session = db_session if db_session is not None else SessionLocal()
     try:
         stale_scans = session.query(ScanHistory).filter(ScanHistory.status.in_(["pending", "running"])).all()
-        if stale_scans:
-            logger.info("Startup sweep: marking %d orphaned scans as failed", len(stale_scans))
-            for scan in stale_scans:
-                scan.status = "failed"
+        reconciled = 0
+        for scan in stale_scans:
+            if getattr(scan, "id", None) is not None and is_scan_worker_active(str(scan.id)):
+                # Do not touch an active scan belonging to this process
+                continue
+            scan.status = "failed"
+            try:
                 warnings = json.loads(scan.warnings) if scan.warnings else []
-                warnings.append("Scan interrupted by server restart.")
-                scan.warnings = json.dumps(warnings)
+                if not isinstance(warnings, list):
+                    warnings = [str(warnings)]
+            except (ValueError, TypeError):
+                warnings = [str(scan.warnings)] if scan.warnings else []
+            restart_msg = "Scan interrupted by server restart."
+            if restart_msg not in warnings:
+                warnings.append(restart_msg)
+            scan.warnings = json.dumps(warnings)
+            reconciled += 1
+        if reconciled:
+            logger.info("Startup sweep: marked %d orphaned scans as failed", reconciled)
             session.commit()
     except Exception as e:
         logger.error("Failed to execute startup scan sweep: %s", e)
@@ -43,14 +67,63 @@ def sweep_orphaned_scans(db_session=None):
         if db_session is None:
             session.close()
 
+def enforce_single_worker_guard(argv=None, environ=None) -> None:
+    """
+    Fail-fast startup guard (AUD7-02): prevent unsupported multi-worker startup
+    when configured worker count can be reliably determined.
+
+    Scan worker tracking (_ACTIVE_SCAN_WORKERS), cancellation registries
+    (_ACTIVE_SCAN_PROCESSES, _CANCELLED_SCANS), and startup orphaned-scan sweeps
+    are process-local; running > 1 ASGI worker is unsupported.
+    """
+    env = environ if environ is not None else os.environ
+    args = list(argv) if argv is not None else list(sys.argv)
+
+    # 1. Official ASGI/Uvicorn/Gunicorn environment variable
+    raw_wc = env.get("WEB_CONCURRENCY")
+    if raw_wc is not None and str(raw_wc).strip() != "":
+        try:
+            if int(str(raw_wc).strip()) > 1:
+                raise RuntimeError(
+                    f"Unsupported multi-worker configuration (WEB_CONCURRENCY={raw_wc!r}). "
+                    "SentinelAI requires single-worker mode (--workers 1 / WEB_CONCURRENCY=1) "
+                    "because scan cancellation and worker registries are process-local."
+                )
+        except ValueError:
+            pass
+
+    # 2. Explicit CLI flags (--workers N, --workers=N, -w N) when visible in argv
+    i = 0
+    while i < len(args):
+        token = str(args[i])
+        worker_val = None
+        if token.startswith("--workers="):
+            worker_val = token.split("=", 1)[1]
+        elif token in ("--workers", "-w") and i + 1 < len(args):
+            worker_val = str(args[i + 1])
+            i += 1
+        if worker_val is not None:
+            try:
+                if int(worker_val.strip()) > 1:
+                    raise RuntimeError(
+                        f"Unsupported multi-worker CLI configuration ({token} {worker_val}). "
+                        "SentinelAI requires single-worker mode (--workers 1)."
+                    )
+            except ValueError:
+                pass
+        i += 1
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Application lifespan context manager: executes database schema initialization,
-    required migrations under PostgreSQL advisory lock, and orphaned scan sweeps on startup.
+    Application lifespan context manager: enforces single-worker deployment guard,
+    executes database schema initialization, required migrations under PostgreSQL
+    advisory lock, and orphaned scan sweeps on startup.
     Preserves fail-fast behavior by raising RuntimeError if initialization or migrations fail.
     """
     try:
+        enforce_single_worker_guard()
         from backend.database.migration import init_db_schema_and_migrations
         init_db_schema_and_migrations(engine, base=Base)
         sweep_orphaned_scans()

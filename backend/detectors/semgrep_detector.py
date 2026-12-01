@@ -45,7 +45,7 @@ class SemgrepDetector:
             default_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "semgrep_rules.yaml"))
             self.rules_path = default_path
 
-    def scan(self, project_dir: str) -> List[Finding]:
+    def scan(self, project_dir: str, timeout_seconds: int = None, scan_id: str = None) -> List[Finding]:
         if not self.is_available:
             msg = "Semgrep CLI is not installed or not found on PATH."
             logger.error(msg)
@@ -73,7 +73,7 @@ class SemgrepDetector:
         ]
 
         try:
-            result = run_scanner_subprocess(cmd)
+            result = run_scanner_subprocess(cmd, timeout_seconds=timeout_seconds, scan_id=scan_id)
 
             # Return codes: 0 = no findings, 1 = findings found. Return codes >= 2 are errors.
             if result.returncode not in (0, 1):
@@ -147,7 +147,7 @@ class SemgrepDetector:
 
             return findings
 
-        except DetectorError:
+        except (DetectorError, TimeoutError):
             raise
         except Exception as e:
             err_msg = f"Unexpected error executing Semgrep scan: {e}"
