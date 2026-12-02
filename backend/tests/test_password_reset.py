@@ -711,3 +711,172 @@ def test_login_failures_normal_flow_and_pop_on_success(client: TestClient, db):
 
     auth_module.reset_auth_rate_limits()
 
+
+# =============================================================================
+# 5. Password-Reset Atomic Claim, SQL Version Increment & Rollback Tests
+# =============================================================================
+
+def test_reset_password_uses_atomic_sql_claim_and_sql_version_increment(client: TestClient, db: Session, monkeypatch):
+    """
+    Verifies that reset_password atomically claims the token via conditional
+    UPDATE ... WHERE used_at IS NULL ... RETURNING before updating the user,
+    and increments users.token_version in SQL rather than Python read-modify-write.
+    """
+    from sqlalchemy import event
+
+    captured_links = []
+    monkeypatch.setattr(
+        auth_module,
+        "send_password_reset_email",
+        lambda email, link: captured_links.append((email, link)),
+    )
+    auth_module.reset_auth_rate_limits()
+
+    client.post("/auth/signup", json={
+        "username": "atomic_sql_user",
+        "email": "atomic_sql@example.com",
+        "password": "OldPassword123!",
+    })
+    client.post("/auth/forgot-password", json={"email": "atomic_sql@example.com"})
+    raw_token = captured_links[0][1].split("token=")[1]
+
+    sql_statements = []
+
+    def capture_sql(conn, cursor, statement, parameters, context, executemany):
+        sql_statements.append(" ".join(statement.split()).lower())
+
+    event.listen(db.get_bind(), "before_cursor_execute", capture_sql)
+    try:
+        resp = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "NewPassword123!",
+        })
+        assert resp.status_code == 200
+        assert resp.json()["message"] == "Password updated. You can now log in."
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", capture_sql)
+
+    claim_idx = next(
+        i for i, stmt in enumerate(sql_statements)
+        if stmt.startswith("update password_reset_tokens")
+        and "used_at is null" in stmt
+        and "returning" in stmt
+    )
+    user_upd_idx = next(
+        i for i, stmt in enumerate(sql_statements)
+        if stmt.startswith("update users") and "token_version=" in stmt
+    )
+    assert claim_idx < user_upd_idx
+    assert "users.token_version + " in sql_statements[user_upd_idx] or "token_version + " in sql_statements[user_upd_idx]
+
+    user = db.query(User).filter(User.username == "atomic_sql_user").first()
+    db.refresh(user)
+    assert user.token_version == 2
+
+
+def test_reset_password_rolls_back_token_claim_on_db_failure(client: TestClient, db: Session, monkeypatch):
+    """
+    Verifies that if a database failure occurs after the reset token is claimed,
+    token consumption (used_at), password update, and token_version increment
+    are all rolled back atomically so the token remains valid and state is unchanged.
+    """
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient as FastAPITestClient
+    from backend.main import app
+    from backend.utils.security import verify_password
+
+    captured_links = []
+    monkeypatch.setattr(
+        auth_module,
+        "send_password_reset_email",
+        lambda email, link: captured_links.append((email, link)),
+    )
+    auth_module.reset_auth_rate_limits()
+
+    client.post("/auth/signup", json={
+        "username": "rollback_user",
+        "email": "rollback@example.com",
+        "password": "InitialPassword123!",
+    })
+    client.post("/auth/forgot-password", json={"email": "rollback@example.com"})
+    raw_token = captured_links[0][1].split("token=")[1]
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    prior_override = app.dependency_overrides.get(auth_module.get_db)
+    app.dependency_overrides[auth_module.get_db] = lambda: db
+    try:
+        with FastAPITestClient(app, raise_server_exceptions=False) as err_client:
+            with patch.object(db, "commit", side_effect=RuntimeError("Simulated commit failure")):
+                err_resp = err_client.post("/auth/reset-password", json={
+                    "token": raw_token,
+                    "new_password": "FailedPassword456!",
+                })
+                assert err_resp.status_code == 500
+    finally:
+        if prior_override is not None:
+            app.dependency_overrides[auth_module.get_db] = prior_override
+        else:
+            app.dependency_overrides.pop(auth_module.get_db, None)
+
+    db.expire_all()
+    user = db.query(User).filter(User.username == "rollback_user").first()
+    token_row = db.query(PasswordResetToken).filter(PasswordResetToken.token_hash == token_hash).first()
+    assert token_row.used_at is None
+    assert user.token_version == 1
+    assert verify_password("InitialPassword123!", user.hashed_password)
+    assert not verify_password("FailedPassword456!", user.hashed_password)
+
+    # Because rollback preserved used_at IS NULL, redeeming the token afterwards succeeds.
+    ok_resp = client.post("/auth/reset-password", json={
+        "token": raw_token,
+        "new_password": "RecoveredPassword789!",
+    })
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["message"] == "Password updated. You can now log in."
+
+    db.expire_all()
+    user = db.query(User).filter(User.username == "rollback_user").first()
+    token_row = db.query(PasswordResetToken).filter(PasswordResetToken.token_hash == token_hash).first()
+    assert token_row.used_at is not None
+    assert user.token_version == 2
+    assert verify_password("RecoveredPassword789!", user.hashed_password)
+
+
+def test_reset_password_rolls_back_claim_for_inactive_user(client: TestClient, db: Session, monkeypatch):
+    """
+    Verifies that if an unused token belongs to an inactive user, claiming it
+    is rolled back and returns the generic HTTP 400 message without mutating used_at.
+    """
+    captured_links = []
+    monkeypatch.setattr(
+        auth_module,
+        "send_password_reset_email",
+        lambda email, link: captured_links.append((email, link)),
+    )
+    auth_module.reset_auth_rate_limits()
+
+    client.post("/auth/signup", json={
+        "username": "inactive_reset_user",
+        "email": "inactive_reset@example.com",
+        "password": "InitialPassword123!",
+    })
+    client.post("/auth/forgot-password", json={"email": "inactive_reset@example.com"})
+    raw_token = captured_links[0][1].split("token=")[1]
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    user = db.query(User).filter(User.username == "inactive_reset_user").first()
+    user.is_active = False
+    db.commit()
+
+    resp = client.post("/auth/reset-password", json={
+        "token": raw_token,
+        "new_password": "NewPassword123!",
+    })
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "This reset link is invalid or has expired."
+
+    db.expire_all()
+    token_row = db.query(PasswordResetToken).filter(PasswordResetToken.token_hash == token_hash).first()
+    user = db.query(User).filter(User.username == "inactive_reset_user").first()
+    assert token_row.used_at is None
+    assert user.token_version == 1

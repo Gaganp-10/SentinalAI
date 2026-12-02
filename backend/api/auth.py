@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, BackgroundTasks
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 import jwt as pyjwt
@@ -736,52 +737,112 @@ def reset_password(
     db: Session = Depends(get_db),
 ):
     """
-    Validates a submitted reset token, hashes it, checks single-use and expiration,
-    and updates the user's password within a single atomic transaction.
+    Serializes password resets per user via a User row lock, atomically claims a
+    single-use reset token, updates the user's password and token_version in SQL,
+    and invalidates other unused tokens within one transaction.
     """
     token_hash = hashlib.sha256(body.token.encode("utf-8")).hexdigest()
+    invalid_detail = "This reset link is invalid or has expired."
 
-    token_record = (
-        db.query(PasswordResetToken)
-        .filter(PasswordResetToken.token_hash == token_hash)
-        .first()
-    )
+    try:
+        # 1. Unlocked lookup of token owner so all concurrent resets for the same user
+        #    acquire locks in a strict parent-then-child order (User -> PasswordResetToken),
+        #    preventing lock-order deadlocks when different tokens for one user race.
+        token_user_id = (
+            db.query(PasswordResetToken.user_id)
+            .filter(PasswordResetToken.token_hash == token_hash)
+            .scalar()
+        )
+        if token_user_id is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=invalid_detail,
+            )
 
-    now = datetime.utcnow()
-    # Reject anything unknown, already used, or expired with the exact same 400
-    if not token_record or token_record.used_at is not None or token_record.expires_at < now:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This reset link is invalid or has expired.",
+        # 2. Acquire exclusive row lock on the User row before locking or updating any token rows.
+        user = (
+            db.query(User)
+            .filter(User.id == token_user_id)
+            .with_for_update()
+            .first()
+        )
+        if not user or not user.is_active:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=invalid_detail,
+            )
+
+        if user.token_version is None:
+            logger.error("User %s has null token_version", user.id)
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Internal server error",
+            )
+
+        # 3. Atomically claim the token inside the User-locked transaction.
+        now = datetime.utcnow()
+        claim_stmt = (
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.token_hash == token_hash,
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.used_at.is_(None),
+                PasswordResetToken.expires_at >= now,
+            )
+            .values(used_at=now)
+            .returning(PasswordResetToken.id, PasswordResetToken.user_id)
+            .execution_options(synchronize_session=False)
+        )
+        claimed = db.execute(claim_stmt).first()
+        if not claimed:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=invalid_detail,
+            )
+
+        claimed_token_id, claimed_user_id = claimed
+
+        # 4. Update password and increment token_version atomically in SQL.
+        new_hashed_password = get_password_hash(body.new_password)
+        user_update = db.execute(
+            update(User)
+            .where(User.id == claimed_user_id, User.is_active.is_(True))
+            .values(
+                hashed_password=new_hashed_password,
+                token_version=User.token_version + 1,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if user_update.rowcount != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=invalid_detail,
+            )
+
+        # 5. Invalidate all other unused tokens for this user in the same transaction.
+        db.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.user_id == claimed_user_id,
+                PasswordResetToken.id != claimed_token_id,
+                PasswordResetToken.used_at.is_(None),
+            )
+            .values(used_at=now)
+            .execution_options(synchronize_session=False)
         )
 
-    user = db.query(User).filter(User.id == token_record.user_id).first()
-    if not user or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This reset link is invalid or has expired.",
-        )
-
-    if user.token_version is None:
-        logger.error("User %s has null token_version", user.id)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
-
-    # Update password and increment token_version within a single transaction to revoke active sessions
-    user.hashed_password = get_password_hash(body.new_password)
-    user.token_version = user.token_version + 1
-    token_record.used_at = now
-
-    # Invalidate all other unused tokens for this user
-    db.query(PasswordResetToken).filter(
-        PasswordResetToken.user_id == user.id,
-        PasswordResetToken.id != token_record.id,
-        PasswordResetToken.used_at.is_(None),
-    ).update({"used_at": now})
-
-    db.commit()
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
     # NOTE: Existing JWT access tokens are immediately invalidated because user.token_version
     # has been incremented. Any subsequent request with an old JWT fails with HTTP 401.
