@@ -2,6 +2,7 @@ import os
 import logging
 from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from uuid import UUID, uuid4
@@ -31,6 +32,16 @@ _SEV_PRIORITY = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 # In-process registry of currently executing scan worker IDs (single-worker assumption).
 _ACTIVE_WORKERS_LOCK = threading.Lock()
 _ACTIVE_SCAN_WORKERS: set = set()
+
+# Dedicated 64-bit PostgreSQL transaction-scoped advisory lock identifier for
+# global scan admission serialization (AUD7-01). Distinct from
+# SENTINEL_MIGRATION_LOCK_ID (74928174) in backend/database/migration.py.
+SENTINEL_SCAN_ADMISSION_LOCK_ID = 74928175
+
+# Single-process fallback mutex used strictly for non-PostgreSQL execution
+# (such as SQLite in automated tests). Never a substitute for PostgreSQL
+# advisory locking in multi-process or multi-replica deployments.
+_SQLITE_ADMISSION_LOCK = threading.Lock()
 
 
 def is_scan_worker_active(scan_id: str) -> bool:
@@ -534,6 +545,97 @@ def run_background_scan(project_id: UUID, scan_history_id: UUID):
         db.close()
 
 
+def _is_pg_lock_not_available(exc: Exception) -> bool:
+    """Return True strictly for PostgreSQL SQLSTATE 55P03 (lock_not_available)."""
+    orig = getattr(exc, "orig", exc)
+    pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if pgcode == "55P03":
+        return True
+    return type(orig).__name__ == "LockNotAvailable"
+
+
+def _admit_scan_atomically(db: Session, project_id: UUID, max_concurrent_scans: Optional[int]) -> ScanHistory:
+    """
+    Atomically check global active scan capacity and persist a new 'pending'
+    ScanHistory row within a single transaction (AUD7-01).
+
+    - When ``max_concurrent_scans`` is disabled (``None`` or ``<= 0``), inserts
+      and commits directly without acquiring an admission lock.
+    - On PostgreSQL, rolls back any pre-existing read-only transaction, sets
+      ``SET TRANSACTION ISOLATION LEVEL READ COMMITTED`` as the first statement
+      in the fresh transaction, bounds lock waits via ``SET LOCAL lock_timeout``,
+      and acquires transaction-scoped ``pg_advisory_xact_lock`` before counting
+      active scans. Lock timeouts (SQLSTATE ``55P03`` / ``LockNotAvailable``)
+      roll back cleanly and raise HTTP 503; other errors roll back and re-raise.
+    - On non-PostgreSQL backends (e.g. SQLite in tests), serializes the entire
+      check-and-insert critical section under ``_SQLITE_ADMISSION_LOCK``.
+    """
+    if max_concurrent_scans is None or max_concurrent_scans <= 0:
+        scan = ScanHistory(project_id=project_id, status="pending")
+        db.add(scan)
+        db.commit()
+        db.refresh(scan)
+        return scan
+
+    bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
+    is_postgres = getattr(getattr(bind, "dialect", None), "name", None) == "postgresql"
+
+    def _run_admission() -> ScanHistory:
+        try:
+            if db.in_transaction():
+                # Clear any read snapshot opened by auth/ownership/file checks
+                # so the fresh transaction can enforce READ COMMITTED before locking.
+                db.rollback()
+
+            if is_postgres:
+                # Must be first statement in the transaction before snapshots or locks.
+                db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+                db.execute(text("SET LOCAL lock_timeout = '5000ms'"))
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(CAST(:lock_id AS BIGINT))"),
+                    {"lock_id": SENTINEL_SCAN_ADMISSION_LOCK_ID},
+                )
+
+            active_scans = (
+                db.query(ScanHistory)
+                .filter(ScanHistory.status.in_(["pending", "running"]))
+                .count()
+            )
+            if active_scans >= max_concurrent_scans:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        f"Scan concurrency limit reached ({max_concurrent_scans} active scans). "
+                        "Please wait for active scans to finish."
+                    ),
+                )
+
+            scan = ScanHistory(project_id=project_id, status="pending")
+            db.add(scan)
+            db.commit()
+            db.refresh(scan)
+            return scan
+        except HTTPException:
+            raise
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            if is_postgres and _is_pg_lock_not_available(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Scan admission is temporarily busy due to lock contention. Please retry shortly.",
+                ) from exc
+            raise
+
+    if is_postgres:
+        return _run_admission()
+    with _SQLITE_ADMISSION_LOCK:
+        return _run_admission()
+
+
 @router.post("/projects/{project_id}/scan", response_model=ScanHistoryOut, status_code=status.HTTP_202_ACCEPTED)
 def trigger_scan(
     project_id: UUID,
@@ -561,27 +663,12 @@ def trigger_scan(
             detail="Project has no uploaded files to scan. Upload files first."
         )
 
-    # Enforce global scan concurrency limit
-    if settings.MAX_CONCURRENT_SCANS is not None and settings.MAX_CONCURRENT_SCANS > 0:
-        active_scans = db.query(ScanHistory).filter(ScanHistory.status.in_(["pending", "running"])).count()
-        if active_scans >= settings.MAX_CONCURRENT_SCANS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Scan concurrency limit reached ({settings.MAX_CONCURRENT_SCANS} active scans). Please wait for active scans to finish."
-            )
+    # Atomically check global scan concurrency limit and register scan row
+    scan = _admit_scan_atomically(db, project_id, settings.MAX_CONCURRENT_SCANS)
 
-    # Register scan history entry
-    scan = ScanHistory(
-        project_id=project_id,
-        status="pending"
-    )
-    db.add(scan)
-    db.commit()
-    db.refresh(scan)
-    
-    # Schedule background execution
+    # Schedule background execution only after scan admission commits
     background_tasks.add_task(run_background_scan, project_id, scan.id)
-    
+
     return scan
 
 

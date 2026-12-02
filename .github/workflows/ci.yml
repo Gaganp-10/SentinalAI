@@ -208,6 +208,19 @@ jobs:
           print("All Postgres migration smoke assertions verified.")
           EOF
 
+      - name: Run Postgres Scan Admission Concurrency Tests (AUD7-01)
+        env:
+          ENV: production
+          DATABASE_URL: postgresql://sentinel:testpassword123@localhost:5432/security_scanner_smoke
+          POSTGRES_SERVER: localhost
+          POSTGRES_PORT: 5432
+          POSTGRES_DB: security_scanner_smoke
+          POSTGRES_USER: sentinel
+          POSTGRES_PASSWORD: testpassword123
+          SECRET_KEY: test-secret-key-minimum-32-characters-for-testing-purpose
+        run: |
+          python -m backend.tests.postgres_admission_verification
+
   frontend-build-and-audit:
     name: Frontend Build & NPM Dependency Audit
     runs-on: ubuntu-latest
