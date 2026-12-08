@@ -1,11 +1,15 @@
 FROM python:3.13-slim
 
 # Install system dependencies required by psycopg2 compilation and general tooling.
+# Upgrade base-image packages first so pre-installed Debian runtime/tooling libraries
+# (including OpenSSL) receive security updates from trixie-security rather than remaining pinned.
 # curl is included so Semgrep can fetch remote rule sets if needed.
 # libzstd1 is explicitly installed to resolve CVE-2026-124851 (>= 1.5.7+dfsg-1+deb13u1).
 # apt & libapt-pkg7.0 are explicitly installed to resolve CVE-2026-109518 (>= 3.0.4).
+# libssl3t64, openssl, and openssl-provider-legacy are upgraded to resolve CVE-2026-107494 & CVE-2026-124709 (>= 3.5.10-1~deb13u1).
 # Note: Pango/Cairo libraries are removed since WeasyPrint was replaced by xhtml2pdf.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
     build-essential \
     python3-dev \
     libffi-dev \
@@ -14,8 +18,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libzstd1 \
     apt \
     libapt-pkg7.0 \
+    libssl3t64 \
+    openssl \
+    openssl-provider-legacy \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge "1.5.7+dfsg-1+deb13u1" \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libapt-pkg7.0)" ge "3.0.4" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge "3.5.10-1~deb13u1" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge "3.5.10-1~deb13u1" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl-provider-legacy)" ge "3.5.10-1~deb13u1" \
     && rm -rf /var/lib/apt/lists/*
 
 # Create a non-root group and user for security
