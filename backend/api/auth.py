@@ -329,7 +329,7 @@ def get_current_user(db: Session = Depends(get_db), credentials: HTTPAuthorizati
     if user is None:
         raise credentials_exception
     if not user.is_active:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Inactive user")
+        raise credentials_exception
 
     user_token_version = getattr(user, "token_version", 1) or 1
     if raw_token_version != user_token_version:
@@ -391,6 +391,16 @@ def signup(user_in: UserCreate, request: Request, db: Session = Depends(get_db))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="An account with this username or email already exists."
+        )
+
+
+def _ensure_active_login_user(user: User) -> None:
+    """Reject deactivated accounts with HTTP 401 before issuing any JWT."""
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
 
@@ -477,9 +487,11 @@ def login(login_data: LoginRequest, request: Request, db: Session = Depends(get_
             detail="Incorrect username/email or password"
         )
 
-    # Reset failure tracking on successful login
+    # Reset failure tracking on successful credential verification
     with _reset_rate_limit_lock:
         _login_failures.pop((norm_account, client_ip), None)
+
+    _ensure_active_login_user(user)
         
     access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     if user.token_version is None:
@@ -642,6 +654,7 @@ async def google_auth(body: GoogleAuthRequest, request: Request, db: Session = D
         db.refresh(user)
 
     db.refresh(user)
+    _ensure_active_login_user(user)
     if user.token_version is None:
         logger.error("User %s has null token_version", user.id)
         raise HTTPException(

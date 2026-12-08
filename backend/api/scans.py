@@ -672,22 +672,38 @@ def trigger_scan(
     return scan
 
 
-@router.get("/scans/{scan_id}", response_model=ScanHistoryOut)
-def get_scan_status(
+def _resolve_owned_scan(db: Session, scan_id: UUID, user_id: UUID) -> ScanHistory:
+    """Resolve a scan by ID only if its parent project is owned by user_id."""
+    scan = (
+        db.query(ScanHistory)
+        .join(Project)
+        .filter(
+            ScanHistory.id == scan_id,
+            Project.user_id == user_id,
+        )
+        .first()
+    )
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scan not found")
+    return scan
+
+
+def get_owned_scan(
     scan_id: UUID,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+) -> ScanHistory:
+    """Shared FastAPI ownership dependency for scan_id-scoped routes."""
+    return _resolve_owned_scan(db, scan_id, current_user.id)
+
+
+@router.get("/scans/{scan_id}", response_model=ScanHistoryOut)
+def get_scan_status(
+    scan: ScanHistory = Depends(get_owned_scan),
 ):
     """
     Polls the status and aggregate results of a security scan.
     """
-    scan = db.query(ScanHistory).join(Project).filter(
-        ScanHistory.id == scan_id,
-        Project.user_id == current_user.id
-    ).first()
-    
-    if not scan:
-        raise HTTPException(status_code=404, detail="Scan not found")
     return scan
 
 
@@ -718,16 +734,11 @@ def handle_scan_diff(
     db: Session,
     current_user: User,
     project_id: Optional[UUID] = None,
+    target_scan: Optional[ScanHistory] = None,
 ):
     # Verify target scan and project ownership
-    target_scan = (
-        db.query(ScanHistory)
-        .join(Project)
-        .filter(ScanHistory.id == scan_id, Project.user_id == current_user.id)
-        .first()
-    )
-    if not target_scan:
-        raise HTTPException(status_code=404, detail="Scan not found")
+    if target_scan is None:
+        target_scan = _resolve_owned_scan(db, scan_id, current_user.id)
 
     project = (
         db.query(Project)
@@ -737,8 +748,16 @@ def handle_scan_diff(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    if project_id and project.id != project_id:
-        raise HTTPException(status_code=400, detail="Scan does not belong to the specified project")
+    if project_id is not None:
+        requested_project = (
+            db.query(Project)
+            .filter(Project.id == project_id, Project.user_id == current_user.id)
+            .first()
+        )
+        if not requested_project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if project.id != requested_project.id:
+            raise HTTPException(status_code=400, detail="Scan does not belong to the specified project")
 
     if target_scan.status == "failed":
         raise HTTPException(status_code=400, detail="Cannot compare a scan with failed status")
@@ -765,12 +784,18 @@ def handle_scan_diff(
         if base == scan_id:
             raise HTTPException(status_code=400, detail="A scan cannot be compared with itself")
 
-        base_scan = db.query(ScanHistory).filter(ScanHistory.id == base).first()
+        base_scan = (
+            db.query(ScanHistory)
+            .join(Project)
+            .filter(
+                ScanHistory.id == base,
+                ScanHistory.project_id == target_scan.project_id,
+                Project.user_id == current_user.id,
+            )
+            .first()
+        )
         if not base_scan:
             raise HTTPException(status_code=404, detail="Base scan not found")
-
-        if base_scan.project_id != target_scan.project_id:
-            raise HTTPException(status_code=400, detail="Base scan belongs to a different project")
 
         if base_scan.status == "failed":
             raise HTTPException(status_code=400, detail="Base scan has failed status and cannot be used for comparison")
@@ -797,12 +822,13 @@ def get_project_scan_diff(
     base: Optional[UUID] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    target_scan: ScanHistory = Depends(get_owned_scan),
 ):
     """
     Compares the given scan against a base scan (defaults to previous completed scan).
     Returns categorized findings: new, resolved, persisting, regressed, not_comparable.
     """
-    return handle_scan_diff(scan_id, base, db, current_user, project_id=project_id)
+    return handle_scan_diff(scan_id, base, db, current_user, project_id=project_id, target_scan=target_scan)
 
 
 @router.get("/scans/{scan_id}/diff")
@@ -811,9 +837,10 @@ def get_scan_diff(
     base: Optional[UUID] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    target_scan: ScanHistory = Depends(get_owned_scan),
 ):
     """
     Double-mounted scan diff endpoint.
     """
-    return handle_scan_diff(scan_id, base, db, current_user)
+    return handle_scan_diff(scan_id, base, db, current_user, target_scan=target_scan)
 
