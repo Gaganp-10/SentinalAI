@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from uuid import UUID
@@ -76,9 +76,6 @@ def get_project(
 @router.delete("/{project_id}", status_code=status.HTTP_200_OK)
 async def delete_project(
     project_id: UUID,
-    request: Request,
-    password: Optional[str] = None,
-    google_token: Optional[str] = None,
     confirmation: Optional[DeletionConfirmationRequest] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -92,9 +89,9 @@ async def delete_project(
     import shutil
     import uuid
 
-    # Support confirmation via request body, query params, or custom confirmation header
-    confirm_pw = (confirmation.password if confirmation else None) or password or request.headers.get("x-confirm-password")
-    confirm_google = (confirmation.google_token if confirmation else None) or google_token or request.headers.get("x-confirm-google-token")
+    # Accept reauthentication credentials only through the JSON request body.
+    confirm_pw = confirmation.password if confirmation else None
+    confirm_google = confirmation.google_token if confirmation else None
 
     if current_user.hashed_password:
         if not confirm_pw or not verify_password(confirm_pw, current_user.hashed_password):

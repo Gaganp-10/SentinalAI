@@ -1,10 +1,33 @@
 # Caddyfile for SentinelAI Production Deployment
+(redacted_json_log) {
+    log {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request>headers>Authorization replace [REDACTED]
+                request>headers>Cookie replace [REDACTED]
+                request>headers>X-Confirm-Password replace [REDACTED]
+                request>headers>X-Confirm-Google-Token replace [REDACTED]
+                request>uri multi_regexp {
+                    regexp "(?i)([?&;])((?:p|%[57]0)(?:a|%[46]1)(?:s|%[57]3)(?:s|%[57]3)(?:w|%[57]7)(?:o|%[46]f)(?:r|%[57]2)(?:d|%[46]4)(?:=|%3d))[^&#]*" "${1}${2}[REDACTED]"
+                    regexp "(?i)([?&;])((?:g|%[46]7)(?:o|%[46]f)(?:o|%[46]f)(?:g|%[46]7)(?:l|%[46]c)(?:e|%[46]5)(?:_|%5f)(?:t|%[57]4)(?:o|%[46]f)(?:k|%[46]b)(?:e|%[46]5)(?:n|%[46]e)(?:=|%3d))[^&#]*" "${1}${2}[REDACTED]"
+                    regexp "(?i)([?&;])((?:a|%[46]1)(?:c|%[46]3)(?:c|%[46]3)(?:e|%[46]5)(?:s|%[57]3)(?:s|%[57]3)(?:_|%5f)(?:t|%[57]4)(?:o|%[46]f)(?:k|%[46]b)(?:e|%[46]5)(?:n|%[46]e)(?:=|%3d))[^&#]*" "${1}${2}[REDACTED]"
+                    regexp "(?i)([?&;])((?:i|%[46]9)(?:d|%[46]4)(?:_|%5f)(?:t|%[57]4)(?:o|%[46]f)(?:k|%[46]b)(?:e|%[46]5)(?:n|%[46]e)(?:=|%3d))[^&#]*" "${1}${2}[REDACTED]"
+                    regexp "(?i)([?&;])((?:t|%[57]4)(?:o|%[46]f)(?:k|%[46]b)(?:e|%[46]5)(?:n|%[46]e)(?:=|%3d))[^&#]*" "${1}${2}[REDACTED]"
+                }
+            }
+        }
+    }
+}
+
 {
     admin off
     email {$ACME_EMAIL}
     # Optional ACME staging endpoint for testing without rate-limiting.
     # Set ACME_CA in environment (e.g. acme_ca https://acme-staging-v02.api.letsencrypt.org/directory)
     {$ACME_CA:}
+    import redacted_json_log
 }
 
 # Plain-HTTP internal healthcheck listener on loopback
@@ -18,16 +41,7 @@
 
     encode zstd gzip
 
-    log {
-        output stdout
-        format filter {
-            wrap json
-            fields {
-                request>headers>Authorization replace [REDACTED]
-                request>headers>Cookie replace [REDACTED]
-            }
-        }
-    }
+    import redacted_json_log
 
     request_body {
         max_size 55MB

@@ -197,21 +197,21 @@ def test_google_auth_allowlist_when_signup_disabled(client: TestClient, db):
     }
 
     # Mock Google OAuth token verification
-    with patch("httpx.AsyncClient.get") as mock_get:
+    with patch("httpx.AsyncClient.post") as mock_post:
         # Case A: Email not in allowlist -> Rejected
-        mock_get.return_value = MagicMock(status_code=200, json=lambda: {**base_claims, "email": "unauthorized@gmail.com", "name": "Unauthorized User"})
+        mock_post.return_value = MagicMock(status_code=200, json=lambda: {**base_claims, "email": "unauthorized@gmail.com", "name": "Unauthorized User"})
         res = client.post("/api/auth/google", json={"access_token": "valid_token_1"})
         assert res.status_code == 403
         assert "not on the authorized allowlist" in res.json()["detail"]
 
         # Case B: Specific allowed email -> Accepted & Created
-        mock_get.return_value = MagicMock(status_code=200, json=lambda: {**base_claims, "email": "authorized@partner.com", "name": "Partner Admin"})
+        mock_post.return_value = MagicMock(status_code=200, json=lambda: {**base_claims, "email": "authorized@partner.com", "name": "Partner Admin"})
         res2 = client.post("/api/auth/google", json={"access_token": "valid_token_2"})
         assert res2.status_code == 200
         assert "access_token" in res2.json()
 
         # Case C: Domain allowlist (@trusted-domain.com) -> Accepted
-        mock_get.return_value = MagicMock(status_code=200, json=lambda: {**base_claims, "email": "dev@trusted-domain.com", "name": "Domain User"})
+        mock_post.return_value = MagicMock(status_code=200, json=lambda: {**base_claims, "email": "dev@trusted-domain.com", "name": "Domain User"})
         res3 = client.post("/api/auth/google", json={"access_token": "valid_token_3"})
         assert res3.status_code == 200
         assert "access_token" in res3.json()
@@ -248,12 +248,12 @@ def test_delete_project_removes_db_and_files(client: TestClient, db):
     assert os.path.exists(proj_dir)
 
     # 1. Attempt deletion without valid password confirmation -> must be rejected
-    del_fail = client.delete(f"/api/projects/{project_id}", headers=headers, params={"password": "WrongPassword"})
+    del_fail = client.request("DELETE", f"/api/projects/{project_id}", headers=headers, json={"password": "WrongPassword"})
     assert del_fail.status_code == 401
     assert os.path.exists(proj_dir)
 
     # 2. Delete project with valid password confirmation
-    del_res = client.delete(f"/api/projects/{project_id}", headers=headers, params={"password": "Password123!"})
+    del_res = client.request("DELETE", f"/api/projects/{project_id}", headers=headers, json={"password": "Password123!"})
     assert del_res.status_code == 200
     assert "deleted successfully" in del_res.json()["detail"]
 
@@ -279,12 +279,12 @@ def test_delete_account_removes_user_projects_and_files(client: TestClient, db):
         f.write("# payload")
 
     # 1. Attempt deletion with wrong password -> rejected
-    del_fail = client.delete("/api/auth/me", headers=headers, params={"password": "WrongPassword!"})
+    del_fail = client.request("DELETE", "/api/auth/me", headers=headers, json={"password": "WrongPassword!"})
     assert del_fail.status_code == 401
     assert os.path.exists(proj_dir)
 
     # 2. Call DELETE /api/auth/me with correct password
-    del_res = client.delete("/api/auth/me", headers=headers, params={"password": "Password123!"})
+    del_res = client.request("DELETE", "/api/auth/me", headers=headers, json={"password": "Password123!"})
     assert del_res.status_code == 200
 
     # User and project must be gone
@@ -315,7 +315,7 @@ def test_user_cannot_delete_another_users_project_or_files(client: TestClient, d
         f.write("SECRET_KEY = 'super_secret'")
 
     # User B tries to delete User A's project
-    res = client.delete(f"/api/projects/{proj_a.id}", headers=headers_b, params={"password": "Password123!"})
+    res = client.request("DELETE", f"/api/projects/{proj_a.id}", headers=headers_b, json={"password": "Password123!"})
     assert res.status_code == 404
     assert res.json()["detail"] == "Project not found"
 

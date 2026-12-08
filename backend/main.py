@@ -7,6 +7,7 @@ import logging
 import json
 import time
 import threading
+from urllib.parse import parse_qsl, quote, urlencode
 
 from backend.utils.config import settings
 from backend.database.session import engine, Base, SessionLocal
@@ -19,6 +20,63 @@ from contextlib import asynccontextmanager
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+_SENSITIVE_QUERY_PARAMS = frozenset({
+    "password",
+    "google_token",
+    "access_token",
+    "id_token",
+    "token",
+})
+
+
+def redact_sensitive_query_params(full_path: str) -> str:
+    """
+    Redact known credential query parameter values in access-log paths while
+    preserving the request path and non-sensitive query parameters.
+    """
+    if not isinstance(full_path, str) or "?" not in full_path:
+        return full_path
+    path_part, query_and_frag = full_path.split("?", 1)
+    query_part, frag_sep, fragment = query_and_frag.partition("#")
+    if not query_part:
+        return full_path
+    try:
+        pairs = parse_qsl(query_part, keep_blank_values=True)
+        if not pairs:
+            return f"{path_part}?[REDACTED]{frag_sep}{fragment}"
+        redacted_parts = []
+        for key, value in pairs:
+            if key.lower() in _SENSITIVE_QUERY_PARAMS:
+                redacted_parts.append(f"{quote(key, safe='-_.~')}=[REDACTED]")
+            else:
+                redacted_parts.append(urlencode([(key, value)]))
+        return f"{path_part}?{'&'.join(redacted_parts)}{frag_sep}{fragment}"
+    except Exception:
+        return f"{path_part}?[REDACTED]{frag_sep}{fragment}"
+
+
+class _UvicornQueryRedactionFilter(logging.Filter):
+    """Logging filter that strips sensitive query parameters from Uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and len(record.args) >= 3 and isinstance(record.args[2], str):
+            args_list = list(record.args)
+            args_list[2] = redact_sensitive_query_params(args_list[2])
+            record.args = tuple(args_list)
+        elif isinstance(record.msg, str) and "?" in record.msg:
+            record.msg = redact_sensitive_query_params(record.msg)
+        return True
+
+
+def install_uvicorn_access_log_filter() -> None:
+    """Idempotently attach sensitive query-param redaction to uvicorn.access."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _UvicornQueryRedactionFilter) for f in access_logger.filters):
+        access_logger.addFilter(_UvicornQueryRedactionFilter())
+
+
+install_uvicorn_access_log_filter()
 
 def sweep_orphaned_scans(db_session=None):
     """
@@ -123,6 +181,7 @@ async def lifespan(app: FastAPI):
     Preserves fail-fast behavior by raising RuntimeError if initialization or migrations fail.
     """
     try:
+        install_uvicorn_access_log_filter()
         enforce_single_worker_guard()
         from backend.database.migration import init_db_schema_and_migrations
         init_db_schema_and_migrations(engine, base=Base)

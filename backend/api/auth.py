@@ -18,6 +18,7 @@ import threading
 import os
 import sys
 import ipaddress
+import math
 
 from backend.database.session import get_db, SessionLocal
 from backend.models.models import User, PasswordResetToken
@@ -497,9 +498,26 @@ def login(login_data: LoginRequest, request: Request, db: Session = Depends(get_
     }
 
 
+class _GoogleTokenValidationError(Exception):
+    """Internal fixed-reason validation failure for verify_google_token."""
+
+
+def _sanitize_google_verify_error(exc: Exception) -> str:
+    """Fail-closed diagnostic summary: never exposes untrusted text, URLs, tokens, or payloads."""
+    if isinstance(exc, _GoogleTokenValidationError):
+        return str(exc)
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{type(exc).__name__}: upstream tokeninfo request timed out"
+    if isinstance(exc, httpx.HTTPError):
+        return f"{type(exc).__name__}: upstream tokeninfo transport error"
+    return f"{type(exc).__name__}: token verification failed"
+
+
 async def verify_google_token(token: str) -> dict:
     """
     Verifies a Google OAuth access token or ID token via Google's tokeninfo endpoint.
+    Submits credentials via POST application/x-www-form-urlencoded body so raw tokens
+    are never placed in URLs logged by HTTPX.
     Strictly enforces:
       - aud or azp == settings.GOOGLE_CLIENT_ID
       - email_verified is true
@@ -509,46 +527,57 @@ async def verify_google_token(token: str) -> dict:
     """
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.get(
+            resp = await client.post(
                 "https://oauth2.googleapis.com/tokeninfo",
-                params={"access_token": token},
+                data={"access_token": token},
                 timeout=10.0,
             )
             if resp.status_code != 200:
-                resp = await client.get(
+                resp = await client.post(
                     "https://oauth2.googleapis.com/tokeninfo",
-                    params={"id_token": token},
+                    data={"id_token": token},
                     timeout=10.0,
                 )
         if resp.status_code != 200:
-            raise ValueError(f"tokeninfo returned HTTP {resp.status_code}")
+            raise _GoogleTokenValidationError(f"tokeninfo returned HTTP {int(resp.status_code)}")
 
         data = resp.json()
+        if not isinstance(data, dict):
+            raise _GoogleTokenValidationError("invalid tokeninfo payload")
+
         email = data.get("email")
         if not email or not isinstance(email, str) or "@" not in email:
-            raise ValueError("missing or invalid email")
+            raise _GoogleTokenValidationError("missing or invalid email")
 
         aud = data.get("aud")
         azp = data.get("azp")
         expected_client_id = settings.GOOGLE_CLIENT_ID
         if not (aud == expected_client_id or azp == expected_client_id):
-            raise ValueError("audience mismatch")
+            raise _GoogleTokenValidationError("audience mismatch")
 
         email_verified = data.get("email_verified")
         if email_verified not in (True, "true", "True"):
-            raise ValueError("unverified email")
+            raise _GoogleTokenValidationError("unverified email")
 
         now = time.time()
         if "exp" in data:
-            if float(data["exp"]) <= now:
-                raise ValueError("token expired")
+            try:
+                exp_val = float(data["exp"])
+            except (TypeError, ValueError):
+                raise _GoogleTokenValidationError("invalid expiration claim")
+            if not math.isfinite(exp_val) or exp_val <= now:
+                raise _GoogleTokenValidationError("token expired")
         elif "expires_in" in data:
-            if float(data["expires_in"]) <= 0:
-                raise ValueError("token expired")
+            try:
+                exp_in = float(data["expires_in"])
+            except (TypeError, ValueError):
+                raise _GoogleTokenValidationError("invalid expiration claim")
+            if not math.isfinite(exp_in) or exp_in <= 0:
+                raise _GoogleTokenValidationError("token expired")
 
         return data
     except Exception as e:
-        logger.warning("Google token verification failed: %s", e)
+        logger.warning("Google token verification failed: %s", _sanitize_google_verify_error(e))
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired Google access token.",
@@ -641,9 +670,6 @@ def read_users_me(current_user: User = Depends(get_current_user)):
 
 @router.delete("/me", status_code=status.HTTP_200_OK)
 async def delete_account(
-    request: Request,
-    password: Optional[str] = None,
-    google_token: Optional[str] = None,
     confirmation: Optional[DeletionConfirmationRequest] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -658,9 +684,9 @@ async def delete_account(
     import os
     import uuid
 
-    # Read confirmation from JSON body, query params, or custom confirmation header
-    confirm_pw = (confirmation.password if confirmation else None) or password or request.headers.get("x-confirm-password")
-    confirm_google = (confirmation.google_token if confirmation else None) or google_token or request.headers.get("x-confirm-google-token")
+    # Accept reauthentication credentials only through the JSON request body.
+    confirm_pw = confirmation.password if confirmation else None
+    confirm_google = confirmation.google_token if confirmation else None
 
     if current_user.hashed_password:
         if not confirm_pw or not verify_password(confirm_pw, current_user.hashed_password):

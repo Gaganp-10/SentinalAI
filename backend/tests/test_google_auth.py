@@ -34,9 +34,9 @@ def test_google_auth_success_new_and_existing_user(client: TestClient):
         "exp": str(int(time.time()) + 3600),
     }
 
-    # Patch the httpx.AsyncClient.get call inside the endpoint
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(mock_payload)
+    # Patch the httpx.AsyncClient.post call inside the endpoint
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(mock_payload)
 
         # 1. First sign-in (creates user)
         response = client.post("/auth/google", json={"access_token": "valid_google_access_token"})
@@ -55,8 +55,8 @@ def test_google_auth_success_new_and_existing_user(client: TestClient):
     assert me["username"] == "google_user"
 
     # 3. Second sign-in with same Google account (should log into existing user, not create duplicate)
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(mock_payload)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(mock_payload)
 
         response = client.post("/api/auth/google", json={"access_token": "valid_google_access_token_again"})
         assert response.status_code == 200, response.text
@@ -74,8 +74,8 @@ def test_google_auth_invalid_token(client: TestClient):
     mock_bad_response.status_code = 401
     mock_bad_response.text = "Invalid Credentials"
 
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = mock_bad_response
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = mock_bad_response
 
         response = client.post("/auth/google", json={"access_token": "invalid_access_token"})
         assert response.status_code == 401
@@ -91,8 +91,8 @@ def test_google_auth_wrong_audience(client: TestClient):
         "email_verified": True,
         "exp": str(int(time.time()) + 3600),
     }
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(payload)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(payload)
         res = client.post("/api/auth/google", json={"access_token": "wrong_aud_token"})
         assert res.status_code == 401
         assert res.json()["detail"] == "Invalid or expired Google access token."
@@ -106,8 +106,8 @@ def test_google_auth_unverified_email(client: TestClient):
         "email_verified": False,
         "exp": str(int(time.time()) + 3600),
     }
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(payload)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(payload)
         res = client.post("/api/auth/google", json={"access_token": "unverified_email_token"})
         assert res.status_code == 401
         assert res.json()["detail"] == "Invalid or expired Google access token."
@@ -121,8 +121,8 @@ def test_google_auth_expired(client: TestClient):
         "email_verified": True,
         "exp": str(int(time.time()) - 60),  # expired 60 seconds ago
     }
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(payload)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(payload)
         res = client.post("/api/auth/google", json={"access_token": "expired_token"})
         assert res.status_code == 401
         assert res.json()["detail"] == "Invalid or expired Google access token."
@@ -135,8 +135,8 @@ def test_google_auth_missing_email(client: TestClient):
         "email_verified": True,
         "exp": str(int(time.time()) + 3600),
     }
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(payload)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(payload)
         res = client.post("/api/auth/google", json={"access_token": "no_email_token"})
         assert res.status_code == 401
         assert res.json()["detail"] == "Invalid or expired Google access token."
@@ -151,8 +151,8 @@ def test_google_auth_valid_token(client: TestClient):
         "email_verified": True,
         "exp": str(int(time.time()) + 3600),
     }
-    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
-        mock_get.return_value = _mock_tokeninfo_response(payload)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = _mock_tokeninfo_response(payload)
         res = client.post("/api/auth/google", json={"access_token": "valid_token"})
         assert res.status_code == 200
         assert "access_token" in res.json()
