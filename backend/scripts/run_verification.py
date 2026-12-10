@@ -139,7 +139,7 @@ def run_step_3():
     print("STEP 3: Verify invalid GROQ_API_KEY falls back cleanly to templates")
     print("="*80)
     settings.AI_PROVIDER = "groq"
-    settings.GROQ_API_KEY = "gsk_invalid_test_key_1234567890abcdef"
+    settings.GROQ_API_KEY = "invalid"
     db = SessionLocal()
     try:
         user, project, db_file, scan = setup_test_project(db, "Step 3 Invalid Key Project")
