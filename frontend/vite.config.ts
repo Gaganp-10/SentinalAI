@@ -12,7 +12,7 @@ function resolveTsAlias() {
     resolveId(source: string) {
       if (source.startsWith("@/")) {
         const relativePath = source.replace(/^@\//, "");
-        const basePath = path.resolve(__dirname, "src", relativePath);
+        const basePath = path.resolve(import.meta.dirname, "src", relativePath);
 
         const candidates = [
           basePath,
@@ -50,7 +50,7 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "src").replace(/\\/g, "/"),
+      "@": path.resolve(import.meta.dirname, "src").replace(/\\/g, "/"),
     },
   },
   server: {
