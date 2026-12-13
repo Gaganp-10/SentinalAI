@@ -15,7 +15,7 @@ pytest>=8.2.2
 cryptography>=49.0.0
 httpx>=0.27.1
 email-validator>=2.0.0
-google-auth>=2.0.0
+google-auth>=2.63.4
 xhtml2pdf==0.2.21
 pyflakes>=3.2.0
 defusedxml>=0.7.1
