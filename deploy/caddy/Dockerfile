@@ -11,10 +11,13 @@ ARG VITE_GOOGLE_CLIENT_ID=""
 ENV VITE_GOOGLE_CLIENT_ID=$VITE_GOOGLE_CLIENT_ID
 RUN npm run build
 
-# Stage 2: Custom Caddy with patched golang.org/x/net (pinned builder tag)
+# Stage 2: Custom Caddy with patched golang.org/x/net and github.com/klauspost/compress (pinned builder tag)
 FROM caddy:2.11.9-builder-alpine AS caddy-builder
 
-RUN xcaddy build v2.11.9 --replace golang.org/x/net=golang.org/x/net@v0.62.0 --output /usr/bin/caddy
+RUN xcaddy build v2.11.9 \
+    --replace golang.org/x/net=golang.org/x/net@v0.62.0 \
+    --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2 \
+    --output /usr/bin/caddy
 
 # Stage 3: Hardened Caddy Image with Static Files (pinned runner tag)
 FROM caddy:2.11.9-alpine AS runner
