@@ -185,11 +185,15 @@ class Settings(BaseSettings):
     @property
     def sqlalchemy_database_uri(self) -> str:
         if self.DATABASE_URL:
-            # Handle standard postgresql:// vs postgres:// replacement for modern SQLAlchemy
+            # Explicitly select psycopg2 for generic PostgreSQL URLs on SQLAlchemy 2.1+
             url = self.DATABASE_URL
-            if url.startswith("postgres://"):
-                url = url.replace("postgres://", "postgresql://", 1)
+            scheme, sep, rest = url.partition("://")
+            if sep and scheme.lower() in ("postgres", "postgresql"):
+                return f"postgresql+psycopg2://{rest}"
             return url
-        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}/{self.POSTGRES_DB}"
+        return (
+            f"postgresql+psycopg2://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"@{self.POSTGRES_SERVER}/{self.POSTGRES_DB}"
+        )
 
 settings = Settings()

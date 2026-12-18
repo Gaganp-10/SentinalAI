@@ -137,7 +137,7 @@ def run_postgres_password_reset_verification():
         f"Expected PostgreSQL engine, got {engine.url.drivername}. "
         "Ensure TESTING is unset and DATABASE_URL targets PostgreSQL."
     )
-    dsn = engine.url.render_as_string(hide_password=False)
+    dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
     init_db_schema_and_migrations(engine, base=Base)
 
     with psycopg2.connect(dsn) as conn:
