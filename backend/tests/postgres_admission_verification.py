@@ -81,7 +81,7 @@ def run_postgres_admission_verification():
         f"Expected PostgreSQL engine, got {engine.url.drivername}. "
         "Ensure TESTING is unset and DATABASE_URL targets PostgreSQL."
     )
-    dsn = engine.url.render_as_string(hide_password=False)
+    dsn = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
     init_db_schema_and_migrations(engine, base=Base)
 
     setup_db = SessionLocal()
@@ -251,7 +251,7 @@ def run_postgres_admission_verification():
         # 5. REPEATABLE READ regression test: prove READ COMMITTED enforcement prevents stale snapshot bypass
         reset_scans()
         settings.MAX_CONCURRENT_SCANS = 1
-        rr_engine = create_engine(dsn, pool_pre_ping=True, isolation_level="REPEATABLE READ")
+        rr_engine = create_engine(engine.url, pool_pre_ping=True, isolation_level="REPEATABLE READ")
         try:
             RRSession = sessionmaker(autocommit=False, autoflush=False, bind=rr_engine)
 

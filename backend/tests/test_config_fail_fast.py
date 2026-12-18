@@ -1,5 +1,6 @@
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import create_engine, make_url
 from backend.utils.config import Settings
 
 def test_config_allows_defaults_in_development():
@@ -73,3 +74,85 @@ def test_config_succeeds_in_production_with_valid_secure_values():
     )
     assert cfg.ENV == "production"
     assert cfg.POSTGRES_PASSWORD == "super_secure_pg_password_987#"
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        (
+            "postgres://user:pass@db:5432/secdetector",
+            "postgresql+psycopg2://user:pass@db:5432/secdetector",
+        ),
+        (
+            "postgresql://user:pass%231@db:5432/secdetector?sslmode=require&connect_timeout=5",
+            "postgresql+psycopg2://user:pass%231@db:5432/secdetector?sslmode=require&connect_timeout=5",
+        ),
+        (
+            "POSTGRES://user:pass@db:5432/secdetector",
+            "postgresql+psycopg2://user:pass@db:5432/secdetector",
+        ),
+        (
+            "PostgreSQL://user:pass@db:5432/secdetector",
+            "postgresql+psycopg2://user:pass@db:5432/secdetector",
+        ),
+        (
+            "postgresql+psycopg2://user:pass@db:5432/secdetector?sslmode=verify-full",
+            "postgresql+psycopg2://user:pass@db:5432/secdetector?sslmode=verify-full",
+        ),
+        (
+            "postgresql+asyncpg://user:pass@db:5432/secdetector",
+            "postgresql+asyncpg://user:pass@db:5432/secdetector",
+        ),
+        (
+            "postgresql+psycopg://user:pass@db:5432/secdetector",
+            "postgresql+psycopg://user:pass@db:5432/secdetector",
+        ),
+        ("sqlite://", "sqlite://"),
+        ("sqlite:///./test.db", "sqlite:///./test.db"),
+    ],
+)
+def test_sqlalchemy_database_uri_normalizes_schemes(raw_url: str, expected_url: str):
+    """Verify PostgreSQL URLs normalize to psycopg2 while preserving explicit drivers and SQLite."""
+    cfg = Settings(_env_file=None, ENV="development", DATABASE_URL=raw_url)
+    assert cfg.sqlalchemy_database_uri == expected_url
+
+
+def test_sqlalchemy_database_uri_component_fallback_uses_psycopg2():
+    """Verify component-based PostgreSQL URI construction emits postgresql+psycopg2://."""
+    cfg = Settings(
+        _env_file=None,
+        ENV="development",
+        DATABASE_URL=None,
+        POSTGRES_USER="custom_user",
+        POSTGRES_PASSWORD="custom_password",
+        POSTGRES_SERVER="pg-host:5433",
+        POSTGRES_DB="custom_db",
+    )
+    assert cfg.sqlalchemy_database_uri == "postgresql+psycopg2://custom_user:custom_password@pg-host:5433/custom_db"
+
+
+def test_sqlalchemy_database_uri_engine_and_libpq_dsn_conversion():
+    """Verify normalized URLs instantiate psycopg2 engines and round-trip to libpq DSNs."""
+    cfg = Settings(
+        _env_file=None,
+        ENV="development",
+        DATABASE_URL="postgresql://user:pass%23word@db.example:5433/secdetector?sslmode=require&connect_timeout=5",
+    )
+    sa_url = make_url(cfg.sqlalchemy_database_uri)
+    assert sa_url.drivername == "postgresql+psycopg2"
+
+    test_engine = create_engine(sa_url)
+    try:
+        assert test_engine.dialect.driver == "psycopg2"
+    finally:
+        test_engine.dispose()
+
+    libpq_dsn = sa_url.set(drivername="postgresql").render_as_string(hide_password=False)
+    assert libpq_dsn.startswith("postgresql://user:pass%23word@db.example:5433/secdetector?")
+    libpq_url = make_url(libpq_dsn)
+    assert libpq_url.username == "user"
+    assert libpq_url.password == "pass#word"
+    assert libpq_url.host == "db.example"
+    assert libpq_url.port == 5433
+    assert libpq_url.database == "secdetector"
+    assert libpq_url.query == {"sslmode": "require", "connect_timeout": "5"}
